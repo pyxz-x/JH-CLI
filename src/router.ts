@@ -1,0 +1,296 @@
+/**
+ * 聚盒 (juhe) — 别名解析与故障转移。
+ *
+ * 这是整个网关的心脏，只做两件事：
+ *   1. 把客户端请求的「模型名」翻译成一组有序候选（resolveCandidates）
+ *   2. 按候选依次尝试，直到某个上游真正给出可用响应（dispatch）
+ *
+ * 铁律：dispatch 只在「尚未向客户端写出任何字节」时才会切换候选。
+ * 一旦 attempt 返回 commit，调用方必须立刻开始转发，不允许再重试。
+ */
+
+import type { AttemptRecord, Candidate, Config, ProviderConfig, RouteConfig, RouteTarget } from './types.ts';
+import { LimiterRegistry } from './limit.ts';
+import { resolvedProvider } from './config.ts';
+
+/* ------------------------------------------------------------------ *
+ * 解析
+ * ------------------------------------------------------------------ */
+
+function targetToCandidate(
+  cfg: Config,
+  t: RouteTarget,
+): Candidate | undefined {
+  const raw = cfg.providers.find((p) => p.id === t.provider);
+  if (!raw) return undefined;
+  if (raw.enabled === false) return undefined;
+  return {
+    provider: resolvedProvider(raw),
+    model: t.model,
+    weight: typeof t.weight === 'number' && t.weight > 0 ? t.weight : 1,
+    fallbackOnly: t.fallbackOnly === true,
+  };
+}
+
+function routeCandidates(cfg: Config, route: RouteConfig): Candidate[] {
+  const out: Candidate[] = [];
+  for (const t of route.targets) {
+    const c = targetToCandidate(cfg, t);
+    if (c) out.push(c);
+  }
+  return out;
+}
+
+/** 加权随机排列：权重越大越可能排在前面，同权重等价于均匀轮转。 */
+function weightedShuffle(items: Candidate[], rng: () => number): Candidate[] {
+  const pool = items.map((c) => ({ c, key: Math.pow(rng(), 1 / c.weight) }));
+  pool.sort((a, b) => b.key - a.key);
+  return pool.map((p) => p.c);
+}
+
+function defaultRng(): number {
+  return Math.random();
+}
+
+/**
+ * 把请求的模型名解析成候选列表。
+ *
+ * 顺序：别名路由 → `providerId:model` 显式指定 → provider 的 models 声明兜底。
+ * 全部不中则返回 undefined（调用方应回 404 并附上可用清单）。
+ */
+export function resolveCandidates(
+  cfg: Config,
+  requested: string,
+  rng: () => number = defaultRng,
+): Candidate[] | undefined {
+  const name = requested.trim();
+  if (!name) return undefined;
+
+  // 1) 别名
+  const route = cfg.routes.find((r) => r.alias === name);
+  if (route) {
+    const all = routeCandidates(cfg, route);
+    if (all.length === 0) return undefined;
+    const primary = all.filter((c) => !c.fallbackOnly);
+    const backup = all.filter((c) => c.fallbackOnly);
+    const ordered =
+      route.strategy === 'priority' || primary.length <= 1
+        ? primary
+        : weightedShuffle(primary, rng);
+    return [...ordered, ...backup];
+  }
+
+  // 2) providerId:model 显式指定
+  const colon = name.indexOf(':');
+  if (colon > 0) {
+    const pid = name.slice(0, colon);
+    const raw = cfg.providers.find((p) => p.id === pid);
+    if (raw && raw.enabled !== false) {
+      return [
+        {
+          provider: resolvedProvider(raw),
+          model: name.slice(colon + 1),
+          weight: 1,
+          fallbackOnly: false,
+        },
+      ];
+    }
+  }
+
+  // 3) 任何声明过这个模型的 enabled provider
+  const hits: Candidate[] = [];
+  for (const p of cfg.providers) {
+    if (p.enabled === false) continue;
+    if (p.models?.includes(name)) {
+      hits.push({ provider: resolvedProvider(p), model: name, weight: 1, fallbackOnly: false });
+    }
+  }
+  if (hits.length > 0) return hits;
+
+  return undefined;
+}
+
+/* ------------------------------------------------------------------ *
+ * 上游响应分类
+ * ------------------------------------------------------------------ */
+
+/** 上游错误里「换个站再试就好」的信号。 */
+const MODEL_MISSING_RE =
+  /(model|模型)[^\n]{0,80}(not\s*(exist|found|available)|does\s*not\s*exist|不存在|未找到|不存|no\s*such)/i;
+
+export type UpstreamVerdict =
+  | { kind: 'retry'; reason: string }
+  | { kind: 'client-error'; reason: string };
+
+/**
+ * 判断一个非 2xx 的上游响应该不该触发故障转移。
+ *
+ * 原则：**只对「换个上游可能就好」的错误转移**。
+ * 400 通常是调用方自己的请求有问题，换站也一样坏 —— 直接回传更快更可诊断。
+ * 唯一例外是 body 里明说「模型不存在」，那本质上是这个站没有这个模型。
+ */
+export function classifyUpstreamFailure(status: number, bodyText: string): UpstreamVerdict {
+  if (status === 429) return { kind: 'retry', reason: 'upstream 429 rate limited' };
+  if (status === 401 || status === 403) {
+    return { kind: 'retry', reason: `upstream ${status} auth rejected` };
+  }
+  if (status === 402) return { kind: 'retry', reason: 'upstream 402 insufficient balance' };
+  if (status === 404) return { kind: 'retry', reason: 'upstream 404 (model/route missing)' };
+  if (status === 408 || status === 504 || status === 524) {
+    return { kind: 'retry', reason: `upstream ${status} timeout` };
+  }
+  if (status === 409 || status === 425 || status === 423) {
+    return { kind: 'retry', reason: `upstream ${status}` };
+  }
+  if (status >= 500) return { kind: 'retry', reason: `upstream ${status}` };
+
+  if (status === 400 && MODEL_MISSING_RE.test(bodyText)) {
+    return { kind: 'retry', reason: 'upstream says model not available' };
+  }
+  return { kind: 'client-error', reason: `upstream ${status}` };
+}
+
+/* ------------------------------------------------------------------ *
+ * 故障转移执行
+ * ------------------------------------------------------------------ */
+
+export type AttemptResult =
+  /** 上游可用，响应可以立刻转发给客户端。 */
+  | { kind: 'commit'; response: Response }
+  /** 上游错误但属于调用方的问题，直接回传，不切换。 */
+  | { kind: 'client-error'; response: Response; status: number }
+  /** 该候选不可用，换下一个。 */
+  | { kind: 'retry'; status?: number; error?: string };
+
+export interface DispatchOptions {
+  cfg: Config;
+  limiters: LimiterRegistry;
+  candidates: Candidate[];
+  signal: AbortSignal;
+  /** 发起一次上游请求。实现方负责超时、协议转换与响应体缓存策略。 */
+  attempt: (candidate: Candidate, signal: AbortSignal) => Promise<AttemptResult>;
+}
+
+export interface DispatchOutcome {
+  /** 有响应可以转发（可能是客户端错误）。 */
+  response?: Response;
+  candidate?: Candidate;
+  failures: AttemptRecord[];
+  /** 是否发生了故障转移。 */
+  failedOver: boolean;
+  error?: string;
+}
+
+export class AbortedError extends Error {
+  constructor() {
+    super('client aborted');
+    this.name = 'AbortedError';
+  }
+}
+
+export async function dispatch(opts: DispatchOptions): Promise<DispatchOutcome> {
+  const { cfg, limiters, candidates, signal } = opts;
+  const failures: AttemptRecord[] = [];
+  let lastError: string | undefined;
+
+  for (const cand of candidates) {
+    if (signal.aborted) throw new AbortedError();
+
+    const limiter = limiters.get(cand.provider.id, {
+      concurrency: cand.provider.concurrency ?? cfg.defaults.concurrency,
+      rpm: cand.provider.rpm,
+      threshold: cfg.defaults.breakerThreshold,
+      cooldownMs: cfg.defaults.breakerCooldownMs,
+    });
+
+    if (!limiter.breaker.allow()) {
+      failures.push({
+        provider: cand.provider.id,
+        model: cand.model,
+        outcome: 'failover',
+        ms: 0,
+        error: `circuit open (${limiter.breaker.consecutiveFailures} consecutive failures)`,
+      });
+      lastError = `provider ${cand.provider.id}: circuit breaker open`;
+      continue;
+    }
+
+    const release = await limiter.sem.acquire(signal);
+    const t0 = Date.now();
+    try {
+      await limiter.rate?.take(signal, 2000);
+      const result = await opts.attempt(cand, signal);
+      const ms = Date.now() - t0;
+
+      if (result.kind === 'commit') {
+        limiter.breaker.recordSuccess();
+        return {
+          response: result.response,
+          candidate: cand,
+          failures,
+          failedOver: failures.length > 0,
+        };
+      }
+      if (result.kind === 'client-error') {
+        // 上游活着，只是这次请求本身有问题，不该惩罚它的健康度。
+        limiter.breaker.recordSuccess();
+        return {
+          response: result.response,
+          candidate: cand,
+          failures,
+          failedOver: failures.length > 0,
+        };
+      }
+      limiter.breaker.recordFailure();
+      failures.push({
+        provider: cand.provider.id,
+        model: cand.model,
+        status: result.status,
+        outcome: 'failover',
+        ms,
+        error: result.error,
+      });
+      lastError = `provider ${cand.provider.id}: ${result.error ?? `HTTP ${result.status}`}`;
+    } catch (e) {
+      const ms = Date.now() - t0;
+      if (signal.aborted) throw new AbortedError();
+      limiter.breaker.recordFailure();
+      const msg = (e as Error)?.message ?? String(e);
+      failures.push({
+        provider: cand.provider.id,
+        model: cand.model,
+        outcome: 'failover',
+        ms,
+        error: msg,
+      });
+      lastError = `provider ${cand.provider.id}: ${msg}`;
+    } finally {
+      release();
+    }
+  }
+
+  return {
+    failures,
+    failedOver: failures.length > 0,
+    error: lastError ?? 'no candidates available',
+  };
+}
+
+/* ------------------------------------------------------------------ *
+ * 诊断辅助
+ * ------------------------------------------------------------------ */
+
+/** 汇总所有可被客户端请求的模型名（别名 + 显式声明的模型）。 */
+export function availableModels(cfg: Config): Array<{ id: string; owned_by: string; kind: string }> {
+  const out: Array<{ id: string; owned_by: string; kind: string }> = [];
+  for (const r of cfg.routes) {
+    out.push({ id: r.alias, owned_by: 'juhe', kind: 'alias' });
+  }
+  for (const p of cfg.providers) {
+    if (p.enabled === false) continue;
+    for (const m of p.models ?? []) {
+      out.push({ id: m, owned_by: p.id, kind: 'model' });
+    }
+  }
+  return out;
+}

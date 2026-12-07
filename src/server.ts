@@ -1,0 +1,810 @@
+/**
+ * 聚盒 (juhe) — HTTP 网关。
+ *
+ * 一个端口同时说两种方言：
+ *   /v1/messages            等 → Anthropic 客户端（Claude Code / Anthropic SDK）
+ *   /v1/chat/completions    等 → OpenAI 客户端（Cline / Cherry Studio / 各类 SDK）
+ *   /v1/models  /health  /stats → 管理用
+ *
+ * 请求生命周期：
+ *   鉴权 → 解析别名 → 选 adapter → 本地作答? → dispatch(带故障转移) → 转发
+ *
+ * 三条铁律在本文件中的落点：
+ *   1. 透传：adapter.wrap 在同协议时返回原响应，这里只做逐字节写盘。
+ *   2. 不重试已开流：dispatch 返回 commit 后立刻开写，此后任何错误只收尾不换站。
+ *   3. 观测不改流：usage 计量挂在 tapSse 旁路上，计量失败不影响转发。
+ */
+
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { once } from 'node:events';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { watch, type FSWatcher } from 'node:fs';
+import { dirname } from 'node:path';
+import type { AddressInfo } from 'node:net';
+
+import type { Candidate, Config, GatewayKey, WireProtocol } from './types.ts';
+import { configPath, loadConfig, validateConfig } from './config.ts';
+import { LimiterRegistry } from './limit.ts';
+import { createLog, type RequestLog, type StatsSnapshot } from './log.ts';
+import { StreamMeter, errorMessageFromJson, usageFromJson } from './meter.ts';
+import { AbortedError, availableModels, classifyUpstreamFailure, dispatch, resolveCandidates, type AttemptResult } from './router.ts';
+import { adapterForPath } from './adapters/index.ts';
+import {
+  errorResponse,
+  extractUpstreamMessage,
+  forwardHeaders,
+  jsonResponse,
+  safeJson,
+} from './adapters/shared.ts';
+import { tapSse } from './sse.ts';
+
+export interface ServerSnapshot extends StatsSnapshot {
+  limiters: Record<string, unknown>;
+}
+
+export interface RunningServer {
+  url: string;
+  host: string;
+  port: number;
+  close(): Promise<void>;
+  snapshot(): ServerSnapshot;
+}
+
+export interface ServeOptions {
+  cfg: Config;
+  host?: string;
+  port?: number;
+  /** 流式响应空闲多久后开始发保活注释。 */
+  pingAfterMs?: number;
+  /** 流式响应空闲多久后判定上游已死。 */
+  idleTimeoutMs?: number;
+  /** 是否监听配置文件改动并热重载（默认开）。 */
+  watchConfig?: boolean;
+  log?: (line: string) => void;
+}
+
+const MAX_BODY = 64 * 1024 * 1024;
+
+function isRec(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function normalizePath(p: string): string {
+  if (p.length > 1 && p.endsWith('/')) return p.replace(/\/+$/, '');
+  return p;
+}
+
+/** 路径 + 请求头 → 入口方言。 */
+export function protocolForPath(path: string, req?: IncomingMessage): WireProtocol {
+  if (path.startsWith('/v1/messages')) return 'anthropic';
+  if (req) {
+    // Claude Code 会在每个请求上带 anthropic-version；用 x-api-key 且无 Bearer 也是信号。
+    if (req.headers['anthropic-version'] !== undefined) return 'anthropic';
+    const authz = req.headers.authorization;
+    if (req.headers['x-api-key'] !== undefined && authz === undefined) return 'anthropic';
+  }
+  return 'openai';
+}
+
+/* ------------------------------------------------------------------ *
+ * 鉴权
+ * ------------------------------------------------------------------ */
+
+function sha(s: string): Buffer {
+  return createHash('sha256').update(s).digest();
+}
+
+function extractToken(req: IncomingMessage): string | undefined {
+  const x = req.headers['x-api-key'];
+  if (typeof x === 'string' && x.length > 0) return x;
+  const authz = req.headers.authorization;
+  if (typeof authz === 'string') {
+    const m = /^Bearer\s+(.+)$/i.exec(authz.trim());
+    if (m) return m[1]!.trim();
+  }
+  return undefined;
+}
+
+function authenticate(req: IncomingMessage, cfg: Config): GatewayKey | 'anonymous' | undefined {
+  if (cfg.auth === 'none') return 'anonymous';
+  const token = extractToken(req);
+  if (!token) return undefined;
+  const got = sha(token);
+  for (const k of cfg.keys) {
+    if (k.disabled) continue;
+    if (timingSafeEqual(sha(k.key), got)) return k;
+  }
+  return undefined;
+}
+
+/** 模型白名单匹配，支持 `*` 通配。 */
+function modelAllowed(key: GatewayKey | 'anonymous', model: string): boolean {
+  if (key === 'anonymous') return true;
+  const allow = key.allow;
+  if (!allow || allow.length === 0) return true;
+  return allow.some((pat) => {
+    if (pat === '*') return true;
+    const re = new RegExp(`^${pat.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`);
+    return re.test(model);
+  });
+}
+
+/* ------------------------------------------------------------------ *
+ * 主体
+ * ------------------------------------------------------------------ */
+
+export async function startServer(opts: ServeOptions): Promise<RunningServer> {
+  // cfg 有意用 let：配置文件热重载时整个替换引用，所有闭包立即看到新值。
+  let cfg = opts.cfg;
+  const say = opts.log ?? ((line: string) => process.stdout.write(`${line}\n`));
+  const log = createLog();
+  const limiters = new LimiterRegistry();
+  const pingAfterMs = opts.pingAfterMs ?? 15_000;
+  const idleTimeoutMs = opts.idleTimeoutMs ?? 180_000;
+  const sockets = new Set<import('node:net').Socket>();
+  const bootedAt = Date.now();
+
+  const host = opts.host ?? cfg.host;
+  const port = opts.port ?? cfg.port;
+
+  async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const startedAt = Date.now();
+    const path = normalizePath((req.url ?? '/').split('?')[0] ?? '/');
+    const protocol = protocolForPath(path, req);
+
+    res.setHeader('access-control-allow-origin', '*');
+    res.setHeader('access-control-allow-headers', '*');
+    res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204).end();
+      return;
+    }
+
+    // ---- 无需鉴权的探活与统计 ----
+    if (path === '/health' || path === '/healthz') {
+      sendJson(res, 200, {
+        ok: true,
+        name: 'juhe',
+        version: '0.1.0',
+        uptimeMs: Date.now() - bootedAt,
+        providers: cfg.providers.filter((p) => p.enabled !== false).length,
+        routes: cfg.routes.length,
+        auth: cfg.auth,
+      });
+      return;
+    }
+    if (path === '/stats') {
+      sendJson(res, 200, { ...log.snapshot(), limiters: limiters.snapshot() });
+      return;
+    }
+    // ---- 鉴权 ----
+    const key = authenticate(req, cfg);
+    if (key === undefined) {
+      const r = errorResponse(401, '网关密钥无效或缺失（x-api-key / Authorization: Bearer）', protocol);
+      await sendResponse(res, r, { protocol });
+      return;
+    }
+
+    // ---- /v1/models：本地合成（必须在 adapter 查找之前，因为 models 不是 adapter 路径） ----
+    if (path === '/v1/models' && (req.method === 'GET' || req.method === 'HEAD')) {
+      await sendResponse(res, modelsResponse(cfg, protocol, key), { protocol });
+      return;
+    }
+
+    // ---- 选 adapter ----
+    const adapter = adapterForPath(path);
+    if (!adapter) {
+      await sendResponse(
+        res,
+        errorResponse(
+          404,
+          `未知端点 ${path}。可用：/v1/messages, /v1/messages/count_tokens, /v1/chat/completions, /v1/models, /v1/embeddings, /health, /stats`,
+          protocol,
+        ),
+        { protocol },
+      );
+      return;
+    }
+
+    if (req.method !== 'POST') {
+      await sendResponse(
+        res,
+        errorResponse(405, `${path} 只支持 POST`, protocol),
+        { protocol },
+      );
+      return;
+    }
+
+    // ---- 读 body ----
+    let raw: Buffer;
+    try {
+      raw = await readBody(req);
+    } catch (e) {
+      await sendResponse(res, errorResponse(413, (e as Error).message, protocol), { protocol });
+      return;
+    }
+
+    let body: unknown;
+    if (raw.length > 0) {
+      try {
+        body = JSON.parse(raw.toString('utf8'));
+      } catch {
+        await sendResponse(
+          res,
+          errorResponse(400, '请求体不是合法 JSON', protocol),
+          { protocol },
+        );
+        return;
+      }
+    }
+    if (!isRec(body)) {
+      await sendResponse(res, errorResponse(400, '请求体必须是 JSON 对象', protocol), { protocol });
+      return;
+    }
+
+    const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
+    const wantsStream = body.stream === true;
+
+    // ---- 解析别名 ----
+    const candidates = resolveCandidates(cfg, requestedModel);
+    if (!candidates || candidates.length === 0) {
+      await sendResponse(
+        res,
+        errorResponse(404, modelNotFoundMessage(cfg, requestedModel), protocol),
+        { protocol },
+      );
+      return;
+    }
+    if (!modelAllowed(key, requestedModel)) {
+      await sendResponse(
+        res,
+        errorResponse(403, `当前密钥无权使用模型 '${requestedModel}'`, protocol),
+        { protocol },
+      );
+      return;
+    }
+
+    // ---- 客户端断连 → 中止上游 ----
+    const clientAbort = new AbortController();
+    const onClose = (): void => {
+      if (!res.writableEnded) clientAbort.abort();
+    };
+    res.on('close', onClose);
+
+    const entry: RequestLog = {
+      ts: startedAt,
+      path,
+      alias: requestedModel,
+      provider: '',
+      model: '',
+      status: 0,
+      ms: 0,
+      stream: wantsStream,
+      client: key === 'anonymous' ? undefined : key.name,
+      attempts: 0,
+      reqBytes: raw.length,
+    };
+
+    try {
+      // ---- 本地作答（例如 count_tokens 的估算） ----
+      if (adapter.local) {
+        const localCtx = {
+          protocol,
+          path,
+          method: req.method ?? 'POST',
+          body,
+          headers: toHeaders(req),
+          stream: wantsStream,
+          provider: candidates[0]!.provider,
+          model: candidates[0]!.model,
+          signal: clientAbort.signal,
+        };
+        const localRes = adapter.local(localCtx, candidates.map((c) => c.provider));
+        if (localRes) {
+          entry.provider = 'local';
+          entry.model = requestedModel;
+          entry.status = localRes.status;
+          await sendResponse(res, localRes, { protocol });
+          return;
+        }
+      }
+
+      // ---- dispatch：带故障转移 ----
+      const outcome = await dispatch({
+        cfg,
+        limiters,
+        candidates,
+        signal: clientAbort.signal,
+        attempt: (cand, signal) =>
+          attemptUpstream({ cfg, adapter, req, path, protocol, body, stream: wantsStream, cand, signal }),
+      });
+
+      entry.attempts = outcome.failures.length + (outcome.response ? 1 : 0);
+      if (outcome.failures.length > 0) entry.failures = outcome.failures;
+      entry.provider = outcome.candidate?.provider.id ?? candidates[0]!.provider.id;
+      entry.model = outcome.candidate?.model ?? candidates[0]!.model;
+
+      if (!outcome.response) {
+        entry.status = 502;
+        entry.error = outcome.error;
+        entry.ms = Date.now() - startedAt;
+        await sendResponse(
+          res,
+          errorResponse(502, `所有上游均不可用：${outcome.error ?? 'unknown'}`, protocol),
+          { protocol },
+        );
+        return;
+      }
+
+      entry.status = outcome.response.status;
+      await sendResponse(res, outcome.response, {
+        protocol,
+        stream: wantsStream,
+        pingAfterMs,
+        idleTimeoutMs,
+        signal: clientAbort.signal,
+        onUsage: (u) => {
+          entry.usage = u;
+        },
+      });
+    } catch (e) {
+      if (e instanceof AbortedError || clientAbort.signal.aborted) {
+        entry.status = 499;
+        entry.error = 'client aborted';
+        return;
+      }
+      entry.status = 500;
+      entry.error = (e as Error).message;
+      if (!res.headersSent) {
+        await sendResponse(res, errorResponse(500, (e as Error).message, protocol), { protocol });
+      } else {
+        res.end();
+      }
+    } finally {
+      res.off('close', onClose);
+      entry.ms = Date.now() - startedAt;
+      if (entry.status !== 499) log.request(entry);
+    }
+  }
+
+  const server = createServer((req, res) => {
+    sockets.add(res.socket);
+    handle(req, res).catch((e: unknown) => {
+      try {
+        if (!res.headersSent) {
+          res.writeHead(500, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: String((e as Error)?.message ?? e) } }));
+        } else {
+          res.end();
+        }
+      } catch {
+        /* ignore */
+      }
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address() as AddressInfo;
+  const displayHost = addr.address === '::' || addr.address === '0.0.0.0' ? '127.0.0.1' : addr.address;
+  const url = `http://${displayHost}:${addr.port}`;
+  say(`juhe listening on http://${addr.address}:${addr.port}`);
+
+  // ---- 配置热重载 ----
+  // 调路由/换成上游时不该被迫重启服务，尤其是编辑器已经连在上面的时候。
+  // 注意：并发与 RPM 上限缓存在 LimiterRegistry 里，改这两项仍需重启才生效。
+  let watcher: FSWatcher | undefined;
+  if (opts.watchConfig !== false) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      // 监视目录而非文件：saveConfig 用 rename 原子替换，直接 watch 文件会失效。
+      watcher = watch(dirname(configPath()), { persistent: false }, (_ev, filename) => {
+        if (filename && String(filename) !== 'config.json') return;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          try {
+            const next = loadConfig();
+            const problems = validateConfig(next);
+            if (problems.length > 0) {
+              say(`juhe 配置未生效：${problems[0]}`);
+              return;
+            }
+            cfg = next;
+            say(
+              `juhe 已重载配置（${next.providers.length} 个上游 / ${next.routes.length} 条路由）`,
+            );
+          } catch (e) {
+            say(`juhe 配置重载失败：${(e as Error).message}`);
+          }
+        }, 250);
+      });
+      watcher.on('error', () => undefined);
+    } catch {
+      /* 只读文件系统或不可 watch 的环境：静默降级，不影响服务 */
+      watcher = undefined;
+    }
+  }
+
+  return {
+    url,
+    host: addr.address,
+    port: addr.port,
+    snapshot: () => ({ ...log.snapshot(), limiters: limiters.snapshot() }),
+    async close() {
+      watcher?.close();
+      log.close();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        for (const s of sockets) s.destroy();
+        sockets.clear();
+      });
+    },
+  };
+}
+
+/* ------------------------------------------------------------------ *
+ * 单次上游尝试
+ * ------------------------------------------------------------------ */
+
+interface AttemptArgs {
+  cfg: Config;
+  adapter: NonNullable<ReturnType<typeof adapterForPath>>;
+  req: IncomingMessage;
+  path: string;
+  protocol: WireProtocol;
+  body: Record<string, unknown>;
+  stream: boolean;
+  cand: Candidate;
+  signal: AbortSignal;
+}
+
+async function attemptUpstream(a: AttemptArgs): Promise<AttemptResult> {
+  const { cand, adapter, protocol, stream } = a;
+  const provider = cand.provider;
+  const timeoutMs = provider.timeoutMs ?? a.cfg.defaults.timeoutMs;
+
+  const built = adapter.build({
+    protocol,
+    path: a.path,
+    method: a.req.method ?? 'POST',
+    body: a.body,
+    headers: toHeaders(a.req),
+    stream,
+    provider,
+    model: cand.model,
+    signal: a.signal,
+  });
+
+  const attemptCtl = new AbortController();
+  const timer = setTimeout(() => attemptCtl.abort(), timeoutMs);
+  const signal = AbortSignal.any([a.signal, attemptCtl.signal]);
+
+  const wrapCtx = {
+    protocol,
+    path: a.path,
+    stream,
+    provider,
+    alias: typeof a.body.model === 'string' ? a.body.model : cand.model,
+    model: cand.model,
+  };
+
+  const clearTimer = (): void => clearTimeout(timer);
+
+  let upstream: Response;
+  try {
+    upstream = await fetch(built.url, {
+      method: built.method,
+      headers: built.headers,
+      body: built.body,
+      signal,
+      redirect: 'follow',
+    });
+  } catch (e) {
+    clearTimer();
+    if (a.signal.aborted) throw e;
+    const timedOut = attemptCtl.signal.aborted;
+    return {
+      kind: 'retry',
+      error: timedOut
+        ? `timeout after ${timeoutMs}ms (no response)`
+        : describeFetchError(e),
+    };
+  }
+
+  // ---- 非 2xx ----
+  if (upstream.status < 200 || upstream.status >= 300) {
+    clearTimer();
+    const text = await upstream.text().catch(() => '');
+    const verdict = classifyUpstreamFailure(upstream.status, text);
+    const ct = upstream.headers.get('content-type') ?? '';
+    const message = extractUpstreamMessage(upstream.status, text, ct);
+    if (verdict.kind === 'retry') {
+      return { kind: 'retry', status: upstream.status, error: `${verdict.reason}: ${message}` };
+    }
+    // 调用方自己的问题：按入口方言回传，不切换
+    const echoed = new Response(text, {
+      status: upstream.status,
+      headers: { 'content-type': ct || 'application/json' },
+    });
+    return {
+      kind: 'client-error',
+      status: upstream.status,
+      response: await adapter.wrap(echoed, wrapCtx),
+    };
+  }
+
+  const ct = upstream.headers.get('content-type') ?? '';
+
+  // ---- 中转站经典故障：200 但内容是 HTML 网关错误页 ----
+  if (/text\/html/i.test(ct)) {
+    clearTimer();
+    await upstream.body?.cancel().catch(() => undefined);
+    return {
+      kind: 'retry',
+      status: upstream.status,
+      error: 'upstream returned HTML instead of JSON/SSE（中转站很可能已宕机或欠费）',
+    };
+  }
+
+  // ---- 请求了流式却回了 JSON ----
+  if (stream && !/text\/event-stream/i.test(ct)) {
+    clearTimer();
+    const text = await upstream.text().catch(() => '');
+    const parsed = safeJson(text);
+    const errMsg = errorMessageFromJson(parsed);
+    if (errMsg) {
+      return { kind: 'retry', status: 200, error: `HTTP 200 但体内是错误：${errMsg}` };
+    }
+    if (parsed === undefined) {
+      return {
+        kind: 'retry',
+        status: 200,
+        error: `HTTP 200 但内容无法解析（${ct || 'unknown'}）`,
+      };
+    }
+    const rebuilt = new Response(text, {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+    const wrapped = await adapter.wrap(rebuilt, wrapCtx);
+    return { kind: 'commit', response: wrapped };
+  }
+
+  // ---- 非流式：整体缓冲，这样传输中途失败也还能换站 ----
+  if (!stream) {
+    let text: string;
+    try {
+      text = await upstream.text();
+    } catch (e) {
+      clearTimer();
+      if (a.signal.aborted) throw e;
+      return {
+        kind: 'retry',
+        error: attemptCtl.signal.aborted
+          ? `timeout after ${timeoutMs}ms (body)`
+          : `body read failed: ${(e as Error).message}`,
+      };
+    }
+    clearTimer();
+    const parsed = safeJson(text);
+    const errMsg = errorMessageFromJson(parsed);
+    if (errMsg) return { kind: 'retry', status: 200, error: `HTTP 200 但体内是错误：${errMsg}` };
+    if (parsed === undefined) {
+      return {
+        kind: 'retry',
+        status: 200,
+        error: `HTTP 200 但内容无法解析（${ct || 'unknown'}）：${text.trim().slice(0, 160)}`,
+      };
+    }
+    const rebuilt = new Response(text, {
+      status: upstream.status,
+      headers: { 'content-type': ct || 'application/json' },
+    });
+    return { kind: 'commit', response: await adapter.wrap(rebuilt, wrapCtx) };
+  }
+
+  // ---- 流式：确认拿到 SSE 头即提交，此后绝不换站 ----
+  clearTimer();
+  if (!upstream.body) {
+    return { kind: 'retry', status: upstream.status, error: 'upstream returned empty body' };
+  }
+  return { kind: 'commit', response: await adapter.wrap(upstream, wrapCtx) };
+}
+
+function describeFetchError(e: unknown): string {
+  const err = e as { name?: string; message?: string; cause?: { code?: string; message?: string } };
+  const cause = err?.cause;
+  const code = cause?.code ?? '';
+  const msg = cause?.message ?? err?.message ?? String(e);
+  if (/ENOTFOUND|EAI_AGAIN/.test(code)) return `DNS 解析失败 (${code})`;
+  if (/ECONNREFUSED/.test(code)) return `连接被拒绝 (${code})`;
+  if (/ECONNRESET|EPIPE/.test(code)) return `连接被重置 (${code})`;
+  if (/CERT|TLS|SSL/.test(code)) return `TLS 握手失败 (${code})`;
+  if (err?.name === 'TimeoutError') return '请求超时';
+  return code ? `${code}: ${msg}` : msg;
+}
+
+/* ------------------------------------------------------------------ *
+ * 响应写出
+ * ------------------------------------------------------------------ */
+
+interface SendOptions {
+  protocol: WireProtocol;
+  stream?: boolean;
+  pingAfterMs?: number;
+  idleTimeoutMs?: number;
+  signal?: AbortSignal;
+  onUsage?: (u: import('./types.ts').Usage) => void;
+}
+
+async function sendResponse(
+  res: ServerResponse,
+  response: Response,
+  opts: SendOptions,
+): Promise<void> {
+  const headers = forwardHeaders(response);
+  const ct = headers['content-type'] ?? '';
+  const isSse = /text\/event-stream/i.test(ct);
+
+  if (!isSse) {
+    // 非流式：整体读出，顺便计量
+    const text = await response.text();
+    if (opts.onUsage) {
+      const usage = usageFromJson(opts.protocol, safeJson(text));
+      if (usage) opts.onUsage(usage);
+    }
+    const buf = Buffer.from(text, 'utf8');
+    headers['content-length'] = String(buf.length);
+    res.writeHead(response.status, headers);
+    res.end(buf);
+    return;
+  }
+
+  res.writeHead(response.status, headers);
+  res.flushHeaders?.();
+
+  if (!response.body) {
+    res.end();
+    return;
+  }
+
+  const meter = new StreamMeter(opts.protocol);
+  const tapped = tapSse(response.body, (c) => meter.onChunk(c));
+  const reader = tapped.getReader();
+
+  let lastActivity = Date.now();
+  let finished = false;
+  const watchdog = setInterval(() => {
+    if (finished) return;
+    const idle = Date.now() - lastActivity;
+    if (idle > (opts.idleTimeoutMs ?? 180_000)) {
+      // 上游已死，发一个方言正确的错误事件再收尾
+      try {
+        res.write(
+          opts.protocol === 'anthropic'
+            ? 'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"upstream idle timeout"}}\n\n'
+            : 'data: {"error":{"message":"upstream idle timeout","type":"api_error"}}\n\n',
+        );
+      } catch {
+        /* ignore */
+      }
+      reader.cancel().catch(() => undefined);
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    if (idle > (opts.pingAfterMs ?? 15_000)) {
+      // SSE 注释行：合法且所有解析器都会忽略
+      try {
+        if (!res.write(': juhe-keepalive\n\n')) {
+          /* 背压时忽略，下个周期再试 */
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }, 5000);
+  watchdog.unref?.();
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      lastActivity = Date.now();
+      const ok = res.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      if (!ok) {
+        await once(res, 'drain').catch(() => undefined);
+      }
+    }
+  } catch {
+    /* 客户端断开或上游中断：直接收尾 */
+  } finally {
+    finished = true;
+    clearInterval(watchdog);
+    const result = meter.result();
+    if (result.usage && opts.onUsage) opts.onUsage(result.usage);
+    if (!res.writableEnded) res.end();
+  }
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const buf = Buffer.from(JSON.stringify(body), 'utf8');
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': String(buf.length),
+    'access-control-allow-origin': '*',
+  });
+  res.end(buf);
+}
+
+/* ------------------------------------------------------------------ *
+ * 杂项
+ * ------------------------------------------------------------------ */
+
+async function readBody(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    size += buf.length;
+    if (size > MAX_BODY) throw new Error(`请求体超过 ${MAX_BODY} 字节上限`);
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
+
+function toHeaders(req: IncomingMessage): Headers {
+  const h = new Headers();
+  for (const [k, v] of Object.entries(req.headers)) {
+    if (v === undefined) continue;
+    if (Array.isArray(v)) for (const x of v) h.append(k, x);
+    else h.set(k, v);
+  }
+  return h;
+}
+
+function modelsResponse(cfg: Config, protocol: WireProtocol, key: GatewayKey | 'anonymous'): Response {
+  const models = availableModels(cfg).filter((m) => modelAllowed(key, m.id));
+  if (protocol === 'anthropic') {
+    const data = models.map((m) => ({
+      id: m.id,
+      type: 'model',
+      display_name: m.id,
+      created_at: new Date(0).toISOString().replace(/\.\d+Z$/, 'Z'),
+    }));
+    return jsonResponse(
+      {
+        data,
+        has_more: false,
+        first_id: data[0]?.id ?? null,
+        last_id: data[data.length - 1]?.id ?? null,
+      },
+      200,
+    );
+  }
+  return jsonResponse({
+    object: 'list',
+    data: models.map((m) => ({
+      id: m.id,
+      object: 'model',
+      created: Math.floor(Date.now() / 1000),
+      owned_by: m.owned_by,
+    })),
+  });
+}
+
+function modelNotFoundMessage(cfg: Config, requested: string): string {
+  const aliases = cfg.routes.map((r) => r.alias);
+  const models = [...new Set(cfg.providers.flatMap((p) => p.models ?? []))];
+  const parts = [`未知模型 '${requested}'。`];
+  if (aliases.length > 0) parts.push(`可用别名：${aliases.join(', ')}`);
+  if (models.length > 0) parts.push(`已声明模型：${models.slice(0, 20).join(', ')}`);
+  parts.push(`也可以用 'providerId:model' 显式指定上游。`);
+  return parts.join(' ');
+}

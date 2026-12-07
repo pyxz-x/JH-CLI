@@ -1,0 +1,699 @@
+/**
+ * 聚盒 (juhe) — 可编程的假 LLM 上游。
+ *
+ * 一个零依赖的 HTTP 服务器，同时说 OpenAI 与 Anthropic 两种方言，
+ * 支持 SSE 流式，并能按「模型名里包含的标记」注入真实世界故障。
+ *
+ * 既可以作为测试 fixture 被 import：
+ *   import { startMock } from './mock-upstream.mjs';
+ *   const handle = await startMock();
+ *   // ... 用 handle.url 发请求，用 handle.requests 断言转发是否保真
+ *   await handle.close();
+ *
+ * 也可以作为独立进程启动：
+ *   node test/mock-upstream.mjs --port 9901
+ *
+ * 故障标记（写在 model 名里，对两种协议都生效）：
+ *   boom       → HTTP 500 {error:{message:'mock boom'}}
+ *   rate       → HTTP 429 + Retry-After: 1 {error:{message:'mock rate limited'}}
+ *   badkey     → HTTP 401 {error:{message:'mock invalid api key'}}
+ *   slow       → 延迟 2000ms 再响应
+ *   hang       → 永不响应（客户端 abort 后清理）
+ *   html       → HTTP 200 text/html `<html>502 Bad Gateway</html>`
+ *   badjson    → HTTP 200 application/json `{"oops":`
+ *   badstream  → stream:true 时先推 2 个 delta，然后直接断 socket
+ *
+ * @typedef {object} MockRequestRecord
+ * @property {string} method
+ * @property {string} path
+ * @property {Record<string, string>} headers  小写 key
+ * @property {unknown} body                     解析后的 JSON；解析失败存原始字符串；无 body 为 undefined
+ * @property {number} at                        收到请求的时间戳 (Date.now())
+ *
+ * @typedef {object} MockHandle
+ * @property {string} url
+ * @property {number} port
+ * @property {() => Promise<void>} close
+ * @property {MockRequestRecord[]} requests
+ */
+
+import http from 'node:http';
+import { pathToFileURL } from 'node:url';
+
+const HOST = '127.0.0.1';
+
+/** 固定的非零 usage，方便测试断言。 */
+const INPUT_TOKENS = 17;
+const OUTPUT_TOKENS = 9;
+
+/** /v1/models 列出的模型；标记都覆盖到，方便 fixture 引用。 */
+const MODELS = [
+  'mock-echo',
+  'mock-tool',
+  'mock-boom',
+  'mock-rate',
+  'mock-badkey',
+  'mock-slow',
+  'mock-hang',
+  'mock-html',
+  'mock-badjson',
+  'mock-badstream',
+];
+
+/** 故障标记按「更具体的先匹配」排列。 */
+const FAULTS = [
+  'badstream',
+  'badjson',
+  'badkey',
+  'boom',
+  'rate',
+  'slow',
+  'hang',
+  'html',
+];
+
+/** 从模型名解析出故障标记。 */
+function faultOf(model) {
+  if (typeof model !== 'string') return undefined;
+  for (const f of FAULTS) if (model.includes(f)) return f;
+  return undefined;
+}
+
+/* ------------------------------------------------------------------ *
+ * 基础工具
+ * ------------------------------------------------------------------ */
+
+function recordHeaders(req) {
+  const out = {};
+  for (const [k, v] of Object.entries(req.headers)) {
+    out[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : (v ?? '');
+  }
+  return out;
+}
+
+/** 读完整个请求体，返回 utf8 文本。 */
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+/** 解析 JSON；失败则原样返回字符串；空 body 返回 undefined。 */
+function parseBody(raw) {
+  if (raw === '') return undefined;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function sendJson(res, status, obj, extraHeaders) {
+  if (res.destroyed || res.writableEnded) return;
+  res.writeHead(status, {
+    'content-type': 'application/json',
+    ...extraHeaders,
+  });
+  res.end(JSON.stringify(obj));
+}
+
+function sendError(res, status, message, extraHeaders) {
+  sendJson(res, status, { error: { message } }, extraHeaders);
+}
+
+/**
+ * 延迟 ms 毫秒；若客户端提前断开（req/res 任一 close）则立即返回。
+ * 计时器在断开时清除，close() 时也能通过 force-close 触发的 close 事件清理。
+ */
+/**
+ * 注册「客户端断开」监听。
+ *
+ * 注意：IncomingMessage 的 'close' 会在请求体读完时（complete=true）就触发，
+ * 那并不代表中止；只有连接在请求完成前断掉才算。真正的「读完后 abort」
+ * 由 ServerResponse 的 'close' 捕获。两处都监听以满足清理要求。
+ */
+function onDisconnect(req, res, cb) {
+  const onReqClose = () => {
+    if (!req.complete) cb();
+  };
+  const onResClose = () => cb();
+  req.on('close', onReqClose);
+  res.on('close', onResClose);
+  return () => {
+    req.off('close', onReqClose);
+    res.off('close', onResClose);
+  };
+}
+
+/**
+ * 延迟 ms 毫秒；若客户端提前断开则立即返回。
+ * 计时器在断开时清除，close() 时也能通过 force-close 触发的 close 事件清理。
+ */
+function sleep(ms, req, res) {
+  return new Promise((resolve) => {
+    // 注意：请求体读完后 req.destroyed 就为 true，不能用它判断中止。
+    if (res.destroyed || res.writableEnded) {
+      resolve();
+      return;
+    }
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      off();
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    const off = onDisconnect(req, res, finish);
+  });
+}
+
+/** 挂起直到客户端断开；不写任何响应。 */
+function hang(req, res) {
+  return new Promise((resolve) => {
+    if (res.destroyed || res.writableEnded) {
+      resolve();
+      return;
+    }
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      off();
+      resolve();
+    };
+    const off = onDisconnect(req, res, finish);
+  });
+}
+
+/* ------------------------------------------------------------------ *
+ * 请求内容解析
+ * ------------------------------------------------------------------ */
+
+function textFromContent(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    let out = '';
+    for (const part of content) {
+      if (typeof part === 'string') out += part;
+      else if (part && typeof part.text === 'string') out += part.text;
+    }
+    return out;
+  }
+  return '';
+}
+
+/** 取最后一条 user 消息的纯文本。 */
+function lastUserText(body) {
+  const messages =
+    body && typeof body === 'object' && Array.isArray(body.messages)
+      ? body.messages
+      : [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m && m.role === 'user') return textFromContent(m.content);
+  }
+  return '';
+}
+
+function echoText(body) {
+  return `echo: ${lastUserText(body)}`;
+}
+
+/** 请求是否声明了工具调用，且模型名含 `tool`。 */
+function wantsTool(body, model) {
+  const hasTools =
+    body && typeof body === 'object' && Array.isArray(body.tools) && body.tools.length > 0;
+  return hasTools && typeof model === 'string' && model.includes('tool');
+}
+
+/** 取第一个工具名，缺省 mock_tool。 */
+function firstToolName(body) {
+  const tools =
+    body && typeof body === 'object' && Array.isArray(body.tools) ? body.tools : [];
+  const t = tools[0];
+  if (!t || typeof t !== 'object') return 'mock_tool';
+  if (typeof t.name === 'string') return t.name;
+  const fn = t.function;
+  if (fn && typeof fn === 'object' && typeof fn.name === 'string') return fn.name;
+  return 'mock_tool';
+}
+
+/* ------------------------------------------------------------------ *
+ * SSE 写出
+ * ------------------------------------------------------------------ */
+
+function writeSse(res, event, data, onFlush) {
+  if (res.destroyed || res.writableEnded) return;
+  const payload = typeof data === 'string' ? data : JSON.stringify(data);
+  const text = `${event ? `event: ${event}\n` : ''}data: ${payload}\n\n`;
+  if (onFlush) res.write(text, onFlush);
+  else res.write(text);
+}
+
+function startSse(res) {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream',
+    'cache-control': 'no-cache',
+    connection: 'keep-alive',
+  });
+}
+
+/* ------------------------------------------------------------------ *
+ * OpenAI 方言
+ * ------------------------------------------------------------------ */
+
+function openaiResponse(model, body, tool) {
+  const text = echoText(body);
+  const message = {
+    role: 'assistant',
+    content: tool ? null : text,
+  };
+  if (tool) {
+    message.tool_calls = [
+      {
+        id: 'call_mock',
+        type: 'function',
+        function: { name: firstToolName(body), arguments: '{"ok":true}' },
+      },
+    ];
+  }
+  return {
+    id: 'chatcmpl-mock',
+    object: 'chat.completion',
+    created: Math.floor(Date.now() / 1000),
+    model,
+    choices: [
+      {
+        index: 0,
+        message,
+        finish_reason: tool ? 'tool_calls' : 'stop',
+      },
+    ],
+    usage: {
+      prompt_tokens: INPUT_TOKENS,
+      completion_tokens: OUTPUT_TOKENS,
+      total_tokens: INPUT_TOKENS + OUTPUT_TOKENS,
+    },
+  };
+}
+
+function openaiChunkBase(model) {
+  return {
+    id: 'chatcmpl-mock',
+    object: 'chat.completion.chunk',
+    created: Math.floor(Date.now() / 1000),
+    model,
+  };
+}
+
+function openaiStream(req, res, model, body, tool, badstream) {
+  startSse(res);
+  const base = openaiChunkBase(model);
+  const text = echoText(body);
+
+  if (tool) {
+    const name = firstToolName(body);
+    writeSse(res, undefined, {
+      ...base,
+      choices: [
+        {
+          index: 0,
+          delta: {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_mock',
+                type: 'function',
+                function: { name, arguments: '' },
+              },
+            ],
+          },
+          finish_reason: null,
+        },
+      ],
+    });
+    if (badstream) {
+      writeSse(res, undefined, {
+        ...base,
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [{ index: 0, function: { arguments: '{"ok":true}' } }],
+            },
+            finish_reason: null,
+          },
+        ],
+      }, () => res.socket?.destroy());
+      return;
+    }
+    writeSse(res, undefined, {
+      ...base,
+      choices: [
+        {
+          index: 0,
+          delta: {
+            tool_calls: [{ index: 0, function: { arguments: '{"ok":true}' } }],
+          },
+          finish_reason: null,
+        },
+      ],
+    });
+    writeSse(res, undefined, {
+      ...base,
+      choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+      usage: {
+        prompt_tokens: INPUT_TOKENS,
+        completion_tokens: OUTPUT_TOKENS,
+        total_tokens: INPUT_TOKENS + OUTPUT_TOKENS,
+      },
+    });
+    writeSse(res, undefined, '[DONE]');
+    res.end();
+    return;
+  }
+
+  writeSse(res, undefined, {
+    ...base,
+    choices: [{ index: 0, delta: { role: 'assistant', content: 'echo: ' }, finish_reason: null }],
+  });
+  if (badstream) {
+    writeSse(res, undefined, {
+      ...base,
+      choices: [{ index: 0, delta: { content: text.slice('echo: '.length) }, finish_reason: null }],
+    }, () => res.socket?.destroy());
+    return;
+  }
+  writeSse(res, undefined, {
+    ...base,
+    choices: [{ index: 0, delta: { content: text.slice('echo: '.length) }, finish_reason: null }],
+  });
+  writeSse(res, undefined, {
+    ...base,
+    choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+    usage: {
+      prompt_tokens: INPUT_TOKENS,
+      completion_tokens: OUTPUT_TOKENS,
+      total_tokens: INPUT_TOKENS + OUTPUT_TOKENS,
+    },
+  });
+  writeSse(res, undefined, '[DONE]');
+  res.end();
+}
+
+/* ------------------------------------------------------------------ *
+ * Anthropic 方言
+ * ------------------------------------------------------------------ */
+
+function anthropicResponse(model, body, tool) {
+  const text = echoText(body);
+  const content = [];
+  if (tool) {
+    content.push({
+      type: 'tool_use',
+      id: 'toolu_mock',
+      name: firstToolName(body),
+      input: { ok: true },
+    });
+  } else {
+    content.push({ type: 'text', text });
+  }
+  return {
+    id: 'msg_mock',
+    type: 'message',
+    role: 'assistant',
+    model,
+    content,
+    stop_reason: tool ? 'tool_use' : 'end_turn',
+    stop_sequence: null,
+    usage: {
+      input_tokens: INPUT_TOKENS,
+      output_tokens: OUTPUT_TOKENS,
+    },
+  };
+}
+
+function anthropicStream(req, res, model, body, tool, badstream) {
+  startSse(res);
+  const text = echoText(body);
+
+  writeSse(res, 'message_start', {
+    type: 'message_start',
+    message: {
+      id: 'msg_mock',
+      type: 'message',
+      role: 'assistant',
+      model,
+      content: [],
+      stop_reason: null,
+      stop_sequence: null,
+      usage: { input_tokens: INPUT_TOKENS, output_tokens: 0 },
+    },
+  });
+
+  if (tool) {
+    const name = firstToolName(body);
+    writeSse(res, 'content_block_start', {
+      type: 'content_block_start',
+      index: 0,
+      content_block: { type: 'tool_use', id: 'toolu_mock', name, input: {} },
+    });
+    if (badstream) {
+      writeSse(res, 'content_block_delta', {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'input_json_delta', partial_json: '{"ok":true}' },
+      }, () => res.socket?.destroy());
+      return;
+    }
+    writeSse(res, 'content_block_delta', {
+      type: 'content_block_delta',
+      index: 0,
+      delta: { type: 'input_json_delta', partial_json: '{"ok":true}' },
+    });
+    writeSse(res, 'content_block_stop', { type: 'content_block_stop', index: 0 });
+    writeSse(res, 'message_delta', {
+      type: 'message_delta',
+      delta: { stop_reason: 'tool_use', stop_sequence: null },
+      usage: { output_tokens: OUTPUT_TOKENS },
+    });
+    writeSse(res, 'message_stop', { type: 'message_stop' });
+    res.end();
+    return;
+  }
+
+  writeSse(res, 'content_block_start', {
+    type: 'content_block_start',
+    index: 0,
+    content_block: { type: 'text', text: '' },
+  });
+  writeSse(res, 'content_block_delta', {
+    type: 'content_block_delta',
+    index: 0,
+    delta: { type: 'text_delta', text: 'echo: ' },
+  });
+  if (badstream) {
+    writeSse(res, 'content_block_delta', {
+      type: 'content_block_delta',
+      index: 0,
+      delta: { type: 'text_delta', text: text.slice('echo: '.length) },
+    }, () => res.socket?.destroy());
+    return;
+  }
+  writeSse(res, 'content_block_delta', {
+    type: 'content_block_delta',
+    index: 0,
+    delta: { type: 'text_delta', text: text.slice('echo: '.length) },
+  });
+  writeSse(res, 'content_block_stop', { type: 'content_block_stop', index: 0 });
+  writeSse(res, 'message_delta', {
+    type: 'message_delta',
+    delta: { stop_reason: 'end_turn', stop_sequence: null },
+    usage: { output_tokens: OUTPUT_TOKENS },
+  });
+  writeSse(res, 'message_stop', { type: 'message_stop' });
+  res.end();
+}
+
+/* ------------------------------------------------------------------ *
+ * 路由
+ * ------------------------------------------------------------------ */
+
+async function handle(req, res, requests) {
+  const url = new URL(req.url ?? '/', `http://${HOST}`);
+  const path = url.pathname;
+  const method = (req.method ?? 'GET').toUpperCase();
+
+  const raw = await readBody(req);
+  requests.push({
+    method,
+    path,
+    headers: recordHeaders(req),
+    body: parseBody(raw),
+    at: Date.now(),
+  });
+
+  if (method === 'GET' && path === '/v1/models') {
+    sendJson(res, 200, {
+      object: 'list',
+      data: MODELS.map((id) => ({ id, object: 'model' })),
+    });
+    return;
+  }
+
+  if (method !== 'POST') {
+    sendError(res, 404, 'mock not found');
+    return;
+  }
+
+  const body = parseBody(raw);
+  const model =
+    body && typeof body === 'object' && typeof body.model === 'string'
+      ? body.model
+      : '';
+  const stream =
+    body && typeof body === 'object' && body.stream === true;
+  const fault = faultOf(model);
+
+  if (fault === 'badkey') {
+    sendError(res, 401, 'mock invalid api key');
+    return;
+  }
+  if (fault === 'rate') {
+    sendError(res, 429, 'mock rate limited', { 'retry-after': '1' });
+    return;
+  }
+  if (fault === 'boom') {
+    sendError(res, 500, 'mock boom');
+    return;
+  }
+  if (fault === 'html') {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html>502 Bad Gateway</html>');
+    return;
+  }
+  if (fault === 'badjson') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"oops":');
+    return;
+  }
+  if (fault === 'slow') await sleep(2000, req, res);
+  if (fault === 'hang') {
+    await hang(req, res);
+    return;
+  }
+  if (res.destroyed || res.writableEnded) return;
+
+  if (path === '/v1/messages/count_tokens') {
+    sendJson(res, 200, { input_tokens: INPUT_TOKENS });
+    return;
+  }
+
+  const tool = wantsTool(body, model);
+
+  if (path === '/v1/chat/completions') {
+    if (stream) openaiStream(req, res, model, body, tool, fault === 'badstream');
+    else sendJson(res, 200, openaiResponse(model, body, tool));
+    return;
+  }
+
+  if (path === '/v1/messages') {
+    if (stream) anthropicStream(req, res, model, body, tool, fault === 'badstream');
+    else sendJson(res, 200, anthropicResponse(model, body, tool));
+    return;
+  }
+
+  sendError(res, 404, 'mock not found');
+}
+
+/* ------------------------------------------------------------------ *
+ * 生命周期
+ * ------------------------------------------------------------------ */
+
+/**
+ * 启动假上游。
+ *
+ * @param {{ port?: number }} [opts]
+ * @returns {Promise<MockHandle>}
+ */
+export async function startMock(opts = {}) {
+  const requested = typeof opts.port === 'number' ? opts.port : 0;
+
+  /** @type {MockRequestRecord[]} */
+  const requests = [];
+  const sockets = new Set();
+
+  const server = http.createServer((req, res) => {
+    handle(req, res, requests).catch(() => {
+      if (!res.destroyed) res.destroy();
+    });
+  });
+
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+
+  await new Promise((resolve, reject) => {
+    const onError = (err) => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      resolve();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(requested, HOST);
+  });
+
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : requested;
+
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    // 断掉 keep-alive 与挂起/慢响应的连接，确保 close 不留下悬空句柄。
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(() => resolve()));
+    for (const s of sockets) s.destroy();
+    sockets.clear();
+  };
+
+  return { url: `http://${HOST}:${port}`, port, close, requests };
+}
+
+/* ------------------------------------------------------------------ *
+ * CLI
+ * ------------------------------------------------------------------ */
+
+function parsePort(argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--port') {
+      const n = Number(argv[i + 1]);
+      if (Number.isFinite(n)) return n;
+    } else if (a.startsWith('--port=')) {
+      const n = Number(a.slice('--port='.length));
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return undefined;
+}
+
+const isMain = import.meta.url === pathToFileURL(process.argv[1] ?? '').href;
+
+if (isMain) {
+  const port = parsePort(process.argv.slice(2));
+  const handle = await startMock({ port: port ?? 9901 });
+  console.log(`mock upstream listening on ${handle.url}`);
+}

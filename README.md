@@ -1,0 +1,332 @@
+# 聚盒 juhe · JH-CLI
+
+> 仓库：<https://github.com/pyxz-x/JH-CLI>
+
+**聚盒** —— 把你手里那堆上游（中转站、官方 API、自建服务）聚进一个盒子。
+读作 jú hé，就是「聚合」。
+多上游 LLM API 网关：**一个端口，同时说 OpenAI 与 Anthropic 两种方言。**
+
+把手里的中转站和官方 API 全部填进一个池子，给它们起统一别名，开一个端口共用 ——
+配额自动分摊、站点挂了自动换、改配置不用重启。
+
+- **零依赖**：只用 Node 内置模块。不用 `npm install`，不用 build，不用数据库。
+- **零构建**：Node ≥22.18 原生擦除 TypeScript 类型，`node bin/juhe.mjs` 直接跑。
+- **双协议同端口**：`/v1/messages` 与 `/v1/chat/completions` 路径不冲突，一个进程全包。
+- **开箱即局域网可达**：默认监听 `0.0.0.0:28080`，手机 / 平板 / 另一台电脑直接连。
+
+---
+
+## 30 秒上手
+
+```bash
+cd juhe
+
+# 0) 装上命令（可选，之后直接敲 juhe）
+npm link        # 或者把下面所有 `node bin/juhe.mjs` 换成 `node /path/to/juhe/bin/juhe.mjs`
+
+# 1) 初始化：默认监听 0.0.0.0:28080，
+#    因为要对外，会自动发一把网关密钥并开启鉴权（不想要就 juhe init --open）
+node bin/juhe.mjs init
+
+# 2) 加两个上游：一个中转站，一个官方
+node bin/juhe.mjs provider add relay-a --type openai \
+    --base https://relay-a.example.com/v1 --key '${RELAY_A_KEY}' --rpm 600
+node bin/juhe.mjs provider add official --type anthropic \
+    --base https://api.anthropic.com --key '${ANTHROPIC_API_KEY}'
+
+# 3) 给模型起统一别名（客户端只认这个名字）
+#    @3 = 权重 3（参与加权分摊）；! 前缀 = 纯兜底，只在前面全挂时才用
+node bin/juhe.mjs route set sonnet \
+    'relay-a:claude-sonnet-4-20250514@3,relay-b:claude-3-7-sonnet@1,!official:claude-sonnet-4-5'
+
+# 4) 探活确认
+node bin/juhe.mjs doctor
+
+# 5) 起服务（会把本机和局域网两种地址都打出来）
+node bin/juhe.mjs serve
+```
+
+`serve` 的输出长这样，直接拄走用：
+
+```
+  端点
+    本机     http://127.0.0.1:28080
+    局域网   http://10.0.0.4:28080
+  监听  0.0.0.0:28080
+  鉴权  key
+
+  Claude Code（手机 / 另一台电脑）:
+    export ANTHROPIC_BASE_URL=http://10.0.0.4:28080
+    export ANTHROPIC_AUTH_TOKEN=juhe_xxx
+```
+
+接到客户端：
+
+```bash
+# Claude Code / Anthropic SDK（本机）
+export ANTHROPIC_BASE_URL=http://127.0.0.1:28080
+export ANTHROPIC_AUTH_TOKEN=juhe_xxx
+claude
+
+# 手机 / 另一台电脑：换成服务印出来的局域网地址
+export ANTHROPIC_BASE_URL=http://10.0.0.4:28080
+
+# OpenAI SDK / Cline / Cherry Studio / 任何 OpenAI 兼容客户端
+export OPENAI_BASE_URL=http://127.0.0.1:28080/v1
+export OPENAI_API_KEY=juhe_xxx
+```
+
+只想本机自用（不对局域网开放）：
+
+```bash
+node bin/juhe.mjs init --force --host 127.0.0.1   # 回环地址不生成密钥，本机用不上
+node bin/juhe.mjs serve --host 127.0.0.1
+```
+
+### 关于端口 28080
+
+“8080 前面加个 2”，五位好记。刻意选在 Linux 临时端口段（`32768-60999`）之下 ——
+落在那一段的服务端口理论上会与系统随机分配的外连源端口撞车，重启时偶发 `EADDRINUSE`。
+
+优先级：**命令行 > 环境变量 > 配置文件**
+
+```bash
+node bin/juhe.mjs serve --host 0.0.0.0 --port 3000
+JUHE_HOST=127.0.0.1 JUHE_PORT=12345 node bin/juhe.mjs serve
+```
+
+---
+
+## 三条决定架构的原则
+
+整个实现围绕这三条，它们也是判断「改动是否正确」的标准。
+
+### 1. 响应体永不重新序列化
+
+当**入口协议 == 上游协议**时走字节透传：请求只重写 `body.model` 和鉴权头，响应逐字节 pipe。
+只有协议不同才转换。
+
+这消掉了自建网关最大的 bug 来源 —— 流式转换。Claude Code 的 `thinking` / `tool_use` /
+`cache_control` / `anthropic-beta` 全部原样透传给 Anthropic 上游，不经过任何中间表示。
+
+### 2. failover 只在「首字节发给客户端之前」
+
+候选切换严格限定在连接失败或非 2xx 响应头阶段。一旦开始吐字就绝不重试，
+否则客户端会收到重复错乱的内容。
+
+推论：非流式请求会**先把整个响应体读进内存**再决定是否切换 —— 这样连传输中途断流
+也能换站；流式请求则在确认拿到 `text/event-stream` 头的那一刻提交，之后只收尾不换站。
+
+### 3. 观测不改流
+
+usage 计量挂在 `tapSse` 旁路上（字节原样透传 + 旁路解析事件）。
+计量失败、上游返回垃圾分片，都不会影响主通道。
+
+---
+
+## 核心概念：别名路由
+
+客户端只配置一个 URL 和一个模型名，网关负责翻译成任意上游的真实模型名并做故障转移。
+
+```
+sonnet → [ relay-a:claude-sonnet-4-20250514   weight 3 ]   ← 主池，加权随机分摊
+         [ relay-b:claude-3-7-sonnet-latest   weight 1 ]
+         [ official:claude-sonnet-4-5        兜底 ]        ← 永不主动选中
+```
+
+| 写法 | 含义 |
+| --- | --- |
+| `prov:model` | 普通候选 |
+| `prov:model@3` | 权重 3，权重越大越常被选中 |
+| `!prov:model` | 纯兜底：永不主动选中，只在其它候选全挂后按顺序尝试 |
+| `--priority` | 严格按声明顺序（默认是加权随机，天然分摊配额） |
+
+解析顺序：**别名 → `providerId:model` 显式指定 → provider 的 `--models` 声明**。
+都不中就 404，并在错误信息里列出所有可用别名。
+
+---
+
+## 命令参考
+
+```
+juhe init [--host H] [--port P] [--force] [--open]
+
+juhe provider add <id> --type openai|anthropic --base <url> [--key K]
+                    [--models m1,m2] [--rpm N] [--concurrency N]
+                    [--header 'Name: Value']... [--auth-style bearer|x-api-key|none]
+                    [--version 2023-06-01] [--no-stream-usage] [--note 备注]
+juhe provider ls | rm <id> | enable <id> | disable <id>
+
+juhe route set <别名> <p1:m1[,p2:m2@权重][,!p3:m3]> [--priority|--balance]
+juhe route ls | rm <别名>
+
+juhe key new <名字> [--allow '别名1,gpt-*']   # 支持 * 通配
+juhe key ls | rm <名字>
+
+juhe serve [--host 0.0.0.0] [--port 28080] [--quiet]   # 两者也可用 JUHE_HOST / JUHE_PORT
+juhe doctor [id...]        # 全池 /v1/models 探活 + 延迟排名 + 路由可用性
+juhe models                # 客户端可见的模型名
+juhe stats [--days 7]      # 按上游 / 按别名的请求量、成功率、token
+juhe logs [-n 50] [-f]     # 请求日志（jsonl）
+
+juhe check                 # 校验配置
+juhe config path|show
+```
+
+### 端点
+
+| 路径 | 说明 |
+| --- | --- |
+| `POST /v1/messages` | Anthropic 方言（Claude Code、Anthropic SDK） |
+| `POST /v1/messages/count_tokens` | 转发；若候选全是 OpenAI 方言则本地估算 |
+| `POST /v1/chat/completions` `/v1/completions` `/v1/embeddings` `/v1/responses` | OpenAI 方言 |
+| `GET /v1/models` | 按入口方言返回别名与已声明模型 |
+| `GET /health` `/stats` | 无需鉴权 |
+| `OPTIONS *` | CORS 预检 |
+
+流式响应空闲超过 15s 会自动发 SSE 注释行保活（`:` 开头，所有解析器都会忽略），
+空闲超过 180s 判定上游已死并收尾。
+
+---
+
+## 故障转移规则
+
+**只对「换个上游可能就好」的错误换站。**
+
+| 上游表现 | 处理 |
+| --- | --- |
+| 429 / 401 / 403 / 402 / 404 / 408 / 409 / 423 / 425 / 5xx | **换站** |
+| 连接失败（DNS / 拒绝 / 重置 / TLS） / 超时 | **换站** |
+| HTTP 200 但 `content-type: text/html` | **换站** —— 中转站崩了或欠费，返回的是网关错误页 |
+| HTTP 200 但体是坏 JSON | **换站** |
+| HTTP 200 但体内是 `{error: ...}` | **换站** —— 部分中转站用 200 包错误 |
+| HTTP 200 且收到了 SSE 头 | 提交，不再换站 |
+| 400 / 413 / 422 等调用方错误 | **不换站**，原样回传 —— 换站也一样坏，直接回传更快更好诊断 |
+| 400 但体内明说「模型不存在」 | **换站**（本质是这个站没这个模型） |
+
+另有**熔断**：单个上游连续失败达阈值（默认 3）即打开，冷却 30s 后放行一个探针，
+探针成功则关闭。一次成功即重置计数 —— 健康的站不会因为偶发故障被踢出。
+
+---
+
+## 配置
+
+`$JUHE_HOME/config.json`，默认 `~/.juhe/config.json`。
+
+密钥写 `${ENV_NAME}` 占位符，读取时展开、落盘时保留占位符 —— 配置文件可以安全入库。
+
+```jsonc
+{
+  "host": "0.0.0.0",                    // 默认全部网卡；只想本机用就改 127.0.0.1
+  "port": 28080,                        // 8080 前面加个 2
+  "auth": "key",                       // none | key
+  "keys": [{ "key": "juhe_xxx", "name": "claude-code", "allow": ["sonnet", "gpt-*"] }],
+  "providers": [
+    {
+      "id": "relay-a",
+      "type": "openai",                // 上游方言：openai | anthropic
+      "baseUrl": "https://relay-a.example.com/v1",
+      "apiKey": "${RELAY_A_KEY}",
+      "headers": { "X-Channel": "vip" },
+      "rpm": 600,                      // 每分钟请求上限（令牌桶）
+      "concurrency": 8,                // 并发上限（信号量）
+      "streamUsage": true,             // 流式时带上 stream_options.include_usage
+      "models": ["claude-sonnet-4"]    // 可选：用于 /v1/models 与兜底解析
+    }
+  ],
+  "routes": [
+    {
+      "alias": "sonnet",
+      "strategy": "balance",           // balance | priority
+      "targets": [
+        { "provider": "relay-a", "model": "claude-sonnet-4-20250514", "weight": 3 },
+        { "provider": "official", "model": "claude-sonnet-4-5", "fallbackOnly": true }
+      ]
+    }
+  ],
+  "defaults": {
+    "timeoutMs": 600000,
+    "concurrency": 8,
+    "breakerThreshold": 3,
+    "breakerCooldownMs": 30000
+  }
+}
+```
+
+`baseUrl` 写不写 `/v1` 都对 —— 拼接时会自动去重路径重叠段。
+
+### 热重载
+
+`serve` 期间改动 `config.json` 会**自动生效**（监视 `JUHE_HOME` 目录，250ms 防抖，
+校验不通过则保留旧配置并打印原因），不用重启。编辑器和 Claude Code 都连着的时候很有用。
+
+例外：`concurrency` 与 `rpm` 缓存在限流器里，改这两项需要重启。
+
+---
+
+## 项目结构
+
+```
+bin/juhe.mjs                  入口
+src/
+  types.ts                    冻结接口层：配置 / Adapter 契约 / 统一类型
+  sse.ts                      冻结接口层：SSE 解析 / 生成 / 旁路观测
+  config.ts                   配置读写、环境变量展开、URL 拼接、校验
+  cli.ts                      子命令
+  server.ts                   HTTP 网关：鉴权、路由、故障转移、转发、保活
+  router.ts                   别名解析 + 加权选择 + 故障转移 + 上游错误分类
+  adapters/
+    index.ts                  按入口路径选 adapter
+    anthropic.ts              入口 anthropic 方言
+    openai.ts                 入口 openai 方言
+    shared.ts                 请求头组装、错误体构造、SSE 合成兜底
+  convert/
+    anthropic-openai.ts       双向协议转换（含流式事件序列与 tool_calls 增量聚合）
+  limit.ts                    信号量 / 令牌桶 / 熔断器
+  meter.ts                    usage 与错误的旁路提取
+  log.ts                      jsonl 日志与统计
+test/
+  config.test.ts              配置层
+  convert.test.ts             协议转换
+  mock-upstream.mjs           假上游（双协议 + 故障注入）
+  mock-upstream.test.ts       假上游自测
+  e2e.test.ts                 端到端：双协议双向 + 故障转移 + 熔断 + 鉴权
+```
+
+Adapter 的选择依据是**入口路径**（它负责产出入口方言的输出），
+内部再按 `provider.type` 决定是否转换 —— 所以同协议时 `wrap()` 直接返回原响应，
+天然拿到字节透传。
+
+---
+
+## 测试
+
+```bash
+node --test test/*.test.ts
+```
+
+不需要网络：`test/mock-upstream.mjs` 会起一个双协议假上游，并支持按模型名注入故障 ——
+`mock-boom`（500）、`mock-rate`（429 + Retry-After）、`mock-badkey`（401）、
+`mock-slow`（延迟 2s）、`mock-hang`（永不响应）、`mock-html`（200 + HTML 错误页）、
+`mock-badjson`（200 + 截断 JSON）、`mock-badstream`（流式中途断连）。
+
+---
+
+## 已知取舍
+
+- **不把 `reasoning_content` 映射成 Anthropic 的 `thinking` 块。**
+  真实 thinking 块必须带 `signature` 字段，缺签名会让 Anthropic SDK 的流式累加器
+  构造出非法对象。宁可丢掉推理内容，也不要把客户端弄崩。要 DeepSeek 推理内容请直接打
+  OpenAI 端点。
+- **流式响应里 `message_start.usage.input_tokens` 为 0**（`message_delta` 里是准确值）。
+  OpenAI 上游要到流末尾才知道 prompt tokens，除非缓冲整个流，否则无法提前给出。
+- **熔断按上游，不按模型。** 单站某个模型下架时会每次多付一次往返（仍能自动转移），
+  但不会因为一个模型坏掉就把整个站踢出。
+- **`count_tokens` 对 OpenAI 上游是本地估算**（约 3.2 字符/token），不是精确值。
+- 模型名不支持含 `@`（`@` 保留给权重）。
+
+## 路线
+
+- **P1**：按模型的熔断、TPM 限速、成本统计（单价表）、`/v1/models` 上游聚合、
+  请求级 `x-juhe-provider` 强制指定、失败请求重放
+- **P2**：Gemini 适配器、Responses API 透传、Web 管理面板、粘性会话

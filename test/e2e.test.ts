@@ -1,0 +1,646 @@
+/**
+ * 聚盒 (juhe) — 端到端冒烟：mock 上游 → 网关 → 客户端。
+ *
+ * 覆盖 P0 必须正确的路径：
+ *   · anthropic 入口 + anthropic 上游（Claude Code 直连场景，字节透传）
+ *   · anthropic 入口 + openai 上游（协议转换，流式事件序列）
+ *   · openai 入口 + openai 上游（透传）与 openai 入口 + anthropic 上游（反向转换）
+ *   · 故障转移：500 / 429 / 401 / HTML / 非流式迟到失败 → 换站
+ *   · 熔断、鉴权、/v1/models、alias 解析
+ */
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { startMock } from './mock-upstream.mjs';
+import { startServer } from '../src/server.ts';
+import type { Config } from '../src/types.ts';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 起一套 mock 上游 + 网关。返回可用的 url 与清理函数。 */
+async function bringUp(overrides = {}) {
+  const mock = await startMock();
+  const base = mock.url;
+
+  const cfg = {
+    version: 1,
+    host: '127.0.0.1',
+    port: 0,
+    auth: 'none',
+    keys: [{ key: 'juhe_test_key', name: 'tester' }],
+    providers: [
+      { id: 'oai', type: 'openai', baseUrl: `${base}/v1`, apiKey: 'sk-mock-oai' },
+      { id: 'anth', type: 'anthropic', baseUrl: base, apiKey: 'sk-mock-anth' },
+      {
+        id: 'dead',
+        type: 'openai',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        apiKey: 'sk-dead',
+        timeoutMs: 2000,
+      },
+    ],
+    routes: [
+      { alias: 'sonnet', targets: [{ provider: 'oai', model: 'mock-echo' }] },
+      { alias: 'claude-native', targets: [{ provider: 'anth', model: 'mock-echo' }] },
+      { alias: 'gpt', targets: [{ provider: 'oai', model: 'mock-echo' }] },
+      { alias: 'gpt-on-claude', targets: [{ provider: 'anth', model: 'mock-echo' }] },
+      {
+        alias: 'flaky',
+        strategy: 'priority',
+        targets: [
+          { provider: 'oai', model: 'mock-boom' },
+          { provider: 'oai', model: 'mock-echo' },
+        ],
+      },
+      {
+        alias: 'rate-limited',
+        strategy: 'priority',
+        targets: [
+          { provider: 'oai', model: 'mock-rate' },
+          { provider: 'oai', model: 'mock-echo' },
+        ],
+      },
+      {
+        alias: 'bad-html',
+        strategy: 'priority',
+        targets: [
+          { provider: 'oai', model: 'mock-html' },
+          { provider: 'oai', model: 'mock-echo' },
+        ],
+      },
+      {
+        alias: 'bad-json',
+        strategy: 'priority',
+        targets: [
+          { provider: 'oai', model: 'mock-badjson' },
+          { provider: 'oai', model: 'mock-echo' },
+        ],
+      },
+      {
+        alias: 'all-dead',
+        strategy: 'priority',
+        targets: [
+          { provider: 'oai', model: 'mock-badkey' },
+          { provider: 'dead', model: 'nope' },
+        ],
+      },
+      {
+        alias: 'fallback',
+        strategy: 'priority',
+        targets: [
+          { provider: 'oai', model: 'mock-boom' },
+          { provider: 'oai', model: 'mock-echo', fallbackOnly: true },
+        ],
+      },
+    ],
+    defaults: {
+      timeoutMs: 5000,
+      concurrency: 8,
+      breakerThreshold: 2,
+      breakerCooldownMs: 60_000,
+    },
+    ...overrides,
+  };
+
+  const server = await startServer({ cfg, log: () => {} });
+  return {
+    cfg,
+    mock,
+    server,
+    url: server.url,
+    async close() {
+      await server.close();
+      await mock.close();
+    },
+  };
+}
+
+/** 读 SSE 到完，返回事件数组。 */
+async function readSse(res) {
+  const events = [];
+  let buf = '';
+  const dec = new TextDecoder();
+  for await (const chunk of res.body) {
+    buf += dec.decode(chunk, { stream: true });
+    let i;
+    while ((i = buf.indexOf('\n\n')) >= 0) {
+      const block = buf.slice(0, i);
+      buf = buf.slice(i + 2);
+      let event = '';
+      const data = [];
+      for (const line of block.split('\n')) {
+        if (line.startsWith('event:')) event = line.slice(6).trim();
+        else if (line.startsWith('data:')) data.push(line.slice(5).trim());
+      }
+      if (data.length > 0) events.push({ event, data: data.join('\n') });
+    }
+  }
+  return events;
+}
+
+/* ------------------------------------------------------------------ *
+ * 1. Anthropic 入口 + Anthropic 上游 → 字节透传
+ * ------------------------------------------------------------------ */
+
+test('anthropic 入口 + anthropic 上游：流式透传，事件原样', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-native',
+        max_tokens: 64,
+        stream: true,
+        messages: [{ role: 'user', content: '你好' }],
+      }),
+    });
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type') ?? '', /event-stream/);
+
+    const events = await readSse(res);
+    const names = events.map((e) => e.event);
+    assert.ok(names.includes('message_start'), `缺少 message_start: ${names.join(',')}`);
+    assert.ok(names.includes('message_stop'));
+
+    const text = events
+      .filter((e) => e.event === 'content_block_delta')
+      .map((e) => JSON.parse(e.data).delta?.text ?? '')
+      .join('');
+    assert.match(text, /echo: 你好/);
+
+    // 透传：上游拿到的应当是我们改写过 model 的请求
+    const sent = h.mock.requests.at(-1);
+    assert.equal(sent.path, '/v1/messages');
+    assert.equal(sent.body.model, 'mock-echo');
+    assert.equal(sent.headers['x-api-key'], 'sk-mock-anth');
+  } finally {
+    await h.close();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 2. Anthropic 入口 + OpenAI 上游 → 协议转换
+ * ------------------------------------------------------------------ */
+
+test('anthropic 入口 + openai 上游：流式转换为合法 anthropic 事件序列', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'sonnet',
+        max_tokens: 64,
+        stream: true,
+        system: '你是助手',
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const events = await readSse(res);
+
+    // 严格的合法序列：message_start 必须第一个
+    assert.equal(events[0].event, 'message_start');
+    const start = JSON.parse(events[0].data);
+    assert.equal(start.type, 'message_start');
+    assert.equal(start.message.role, 'assistant');
+
+    // 必须有一个 text 块：start → delta* → stop
+    const starts = events.filter((e) => e.event === 'content_block_start');
+    assert.ok(starts.length >= 1, '没有 content_block_start');
+    const deltas = events.filter((e) => e.event === 'content_block_delta');
+    assert.ok(deltas.length >= 1);
+    assert.equal(deltas[0].data && JSON.parse(deltas[0].data).delta.type, 'text_delta');
+
+    const stops = events.filter((e) => e.event === 'content_block_stop');
+    assert.equal(stops.length, starts.length, 'content_block_start/stop 数量不匹配');
+
+    // 收尾必须是 message_delta → message_stop
+    const tail = events.slice(-2).map((e) => e.event);
+    assert.deepEqual(tail, ['message_delta', 'message_stop']);
+
+    const text = deltas.map((e) => JSON.parse(e.data).delta.text ?? '').join('');
+    assert.match(text, /echo: ping/, `实际文本: ${text}`);
+
+    // 上游收到的必须是 openai 方言的请求，且带 include_usage
+    const sent = h.mock.requests.at(-1);
+    assert.equal(sent.path, '/v1/chat/completions');
+    assert.equal(sent.body.model, 'mock-echo');
+    assert.equal(sent.body.stream, true);
+    assert.equal(sent.body.stream_options.include_usage, true);
+    // system 应被塞成 messages[0]
+    assert.equal(sent.body.messages[0].role, 'system');
+    assert.equal(sent.body.messages[0].content, '你是助手');
+    // anthropic 专有字段不得泄漏给上游
+    assert.equal(sent.body.thinking, undefined);
+  } finally {
+    await h.close();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 3. 非流式双向
+ * ------------------------------------------------------------------ */
+
+test('anthropic 入口 + openai 上游：非流式响应结构正确', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'sonnet',
+        max_tokens: 64,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.type, 'message');
+    assert.equal(json.role, 'assistant');
+    assert.equal(json.stop_reason, 'end_turn');
+    assert.ok(Array.isArray(json.content));
+    assert.equal(json.content[0].type, 'text');
+    assert.match(json.content[0].text, /echo: hi/);
+    assert.equal(json.usage.input_tokens, 17);
+    assert.equal(json.usage.output_tokens, 9);
+  } finally {
+    await h.close();
+  }
+});
+
+test('openai 入口 + openai 上游：原样透传', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'gpt',
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.object, 'chat.completion');
+    assert.match(json.choices[0].message.content, /echo: hi/);
+    const sent = h.mock.requests.at(-1);
+    assert.equal(sent.headers.authorization, 'Bearer sk-mock-oai');
+  } finally {
+    await h.close();
+  }
+});
+
+test('openai 入口 + anthropic 上游：反向转换并落到 /v1/messages', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'gpt-on-claude',
+        messages: [
+          { role: 'system', content: 'be nice' },
+          { role: 'user', content: 'hi' },
+        ],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.object, 'chat.completion');
+    assert.match(json.choices[0].message.content, /echo: hi/);
+    assert.equal(json.usage.prompt_tokens, 17);
+
+    const sent = h.mock.requests.at(-1);
+    assert.equal(sent.path, '/v1/messages');
+    assert.equal(sent.body.system, 'be nice');
+    assert.ok(sent.body.max_tokens > 0, 'anthropic 上游要求 max_tokens');
+  } finally {
+    await h.close();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 4. 故障转移
+ * ------------------------------------------------------------------ */
+
+test('500 触发故障转移，最终成功', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'flaky', messages: [{ role: 'user', content: 'x' }] }),
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.match(json.choices[0].message.content, /echo: x/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('429 触发故障转移', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'rate-limited', messages: [{ role: 'user', content: 'x' }] }),
+    });
+    assert.equal(res.status, 200);
+  } finally {
+    await h.close();
+  }
+});
+
+test('上游返回 HTML 错误页时转移到下一个', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'bad-html', messages: [{ role: 'user', content: 'x' }] }),
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.match(json.choices[0].message.content, /echo: x/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('HTTP 200 但体内是坏 JSON 时转移到下一个', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'bad-json', messages: [{ role: 'user', content: 'x' }] }),
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.match(json.choices[0].message.content, /echo: x/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('全部上游失败 → 502 且错误体符合入口方言', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'all-dead', max_tokens: 8, messages: [{ role: 'user', content: 'x' }] }),
+    });
+    assert.equal(res.status, 502);
+    const json = await res.json();
+    assert.equal(json.type, 'error');
+    assert.ok(json.error.message.length > 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('fallbackOnly 目标只在主候选全挂时才被使用', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'fallback', messages: [{ role: 'user', content: 'x' }] }),
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.match(json.choices[0].message.content, /echo: x/);
+  } finally {
+    await h.close();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 5. 鉴权 / 模型列表 / 路由解析
+ * ------------------------------------------------------------------ */
+
+test('auth=key 时缺密钥 401、错密钥 401、对密钥 200', async () => {
+  const h = await bringUp({ auth: 'key' });
+  try {
+    const body = JSON.stringify({ model: 'gpt', messages: [{ role: 'user', content: 'x' }] });
+
+    const noKey = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body,
+    });
+    assert.equal(noKey.status, 401);
+    const e1 = await noKey.json();
+    assert.equal(e1.error.message.includes('密钥'), true);
+
+    const badKey = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer wrong' },
+      body,
+    });
+    assert.equal(badKey.status, 401);
+
+    const ok = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer juhe_test_key',
+      },
+      body,
+    });
+    assert.equal(ok.status, 200);
+
+    // Anthropic 客户端用 x-api-key
+    const viaHeader = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': 'juhe_test_key' },
+      body,
+    });
+    assert.equal(viaHeader.status, 200);
+  } finally {
+    await h.close();
+  }
+});
+
+test('未知模型 404 且提示可用别名', async () => {
+  const h = await bringUp({ auth: 'key' });
+  try {
+    const res = await fetch(`${h.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': 'juhe_test_key' },
+      body: JSON.stringify({ model: 'nope', max_tokens: 8, messages: [{ role: 'user', content: 'x' }] }),
+    });
+    assert.equal(res.status, 404);
+    const json = await res.json();
+    assert.match(json.error.message, /sonnet/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('/v1/models 按入口方言返回别名', async () => {
+  const h = await bringUp();
+  try {
+    const oa = await (await fetch(`${h.url}/v1/models`)).json();
+    assert.equal(oa.object, 'list');
+    const ids = oa.data.map((m) => m.id);
+    assert.ok(ids.includes('sonnet'));
+    assert.ok(oa.data.every((m) => m.object === 'model'));
+
+    // 带 anthropic 标志头的请求应得到 anthropic 形状
+    const an = await (
+      await fetch(`${h.url}/v1/models`, {
+        headers: { 'anthropic-version': '2023-06-01' },
+      })
+    ).json();
+    assert.ok(Array.isArray(an.data));
+    assert.ok(an.data.every((m) => m.type === 'model'));
+    assert.equal(an.has_more, false);
+  } finally {
+    await h.close();
+  }
+});
+
+test('providerId:model 显式路由绕过别名', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'oai:mock-echo', messages: [{ role: 'user', content: 'y' }] }),
+    });
+    assert.equal(res.status, 200);
+    const sent = h.mock.requests.at(-1);
+    assert.equal(sent.body.model, 'mock-echo');
+  } finally {
+    await h.close();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 6. 熔断与错误不惩罚健康度
+ * ------------------------------------------------------------------ */
+
+test('整个上游连续失败后熔断打开，后续请求直接跳过它', async () => {
+  const h = await bringUp({
+    providers: [
+      { id: 'zombie', type: 'openai', baseUrl: 'http://127.0.0.1:1/v1', timeoutMs: 1000 },
+    ],
+    routes: [{ alias: 'zonly', targets: [{ provider: 'zombie', model: 'm' }] }],
+    defaults: {
+      timeoutMs: 1000,
+      concurrency: 8,
+      breakerThreshold: 2,
+      breakerCooldownMs: 60_000,
+    },
+  });
+  try {
+    const body = JSON.stringify({ model: 'zonly', messages: [{ role: 'user', content: 'x' }] });
+    for (let i = 0; i < 3; i += 1) {
+      const r = await fetch(`${h.url}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body,
+      });
+      assert.equal(r.status, 502);
+      await r.text();
+    }
+    const limiters = h.server.snapshot().limiters.zombie;
+    assert.equal(limiters.breaker.state, 'open');
+    assert.ok(limiters.breaker.failures >= 2);
+  } finally {
+    await h.close();
+  }
+});
+
+test('单次成功即重置熔断计数（健康的站不会因为偶然故障被踢出）', async () => {
+  const h = await bringUp({
+    routes: [
+      {
+        alias: 'mixed',
+        strategy: 'priority',
+        targets: [
+          { provider: 'oai', model: 'mock-boom' },
+          { provider: 'oai', model: 'mock-echo' },
+        ],
+      },
+    ],
+  });
+  try {
+    const body = JSON.stringify({ model: 'mixed', messages: [{ role: 'user', content: 'x' }] });
+    for (let i = 0; i < 5; i += 1) {
+      const r = await fetch(`${h.url}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body,
+      });
+      assert.equal(r.status, 200);
+      await r.text();
+    }
+    const limiters = h.server.snapshot().limiters.oai;
+    assert.equal(limiters.breaker.state, 'closed');
+    assert.equal(limiters.breaker.failures, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('health 与 stats 端点可用', async () => {
+  const h = await bringUp();
+  try {
+    const health = await (await fetch(`${h.url}/health`)).json();
+    assert.equal(health.ok, true);
+    assert.equal(health.routes, 10);
+
+    const stats = await (await fetch(`${h.url}/stats`)).json();
+    assert.ok(stats.totals !== undefined);
+    assert.ok(stats.providers !== undefined);
+  } finally {
+    await h.close();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 7. 客户端中途断开 → 中止上游，不泄漏
+ * ------------------------------------------------------------------ */
+
+test('客户端断开后服务器仍可正常服务', async () => {
+  const h = await bringUp();
+  try {
+    const ctl = new AbortController();
+    const p = fetch(`${h.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'sonnet',
+        max_tokens: 64,
+        stream: true,
+        messages: [{ role: 'user', content: 'x' }],
+      }),
+      signal: ctl.signal,
+    });
+    ctl.abort();
+    await p.catch(() => undefined);
+    await sleep(50);
+
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gpt', messages: [{ role: 'user', content: 'after' }] }),
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.match(json.choices[0].message.content, /echo: after/);
+  } finally {
+    await h.close();
+  }
+});

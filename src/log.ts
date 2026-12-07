@@ -1,0 +1,234 @@
+/**
+ * 聚盒 (juhe) — 请求日志与统计。
+ *
+ * 日志写 jsonl（按天分文件），统计在内存里滚动累计并可由 /stats 读出。
+ * 写入必须是非阻塞且**绝不因日志失败而影响请求**。
+ */
+
+import { createWriteStream, type WriteStream } from 'node:fs';
+import { join } from 'node:path';
+import { ensureHome, logDir } from './config.ts';
+import type { AttemptRecord, Usage } from './types.ts';
+
+export interface RequestLog {
+  ts: number;
+  path: string;
+  alias: string;
+  /** 实际生效的上游与模型（final attempt）。 */
+  provider: string;
+  model: string;
+  status: number;
+  ms: number;
+  ttfbMs?: number;
+  stream: boolean;
+  /** 客户端 key 的名字（auth='none' 时为 undefined）。 */
+  client?: string;
+  /** 实际尝试过的候选数量，>1 说明发生了故障转移。 */
+  attempts: number;
+  failures?: AttemptRecord[];
+  usage?: Usage;
+  error?: string;
+  reqBytes?: number;
+  resBytes?: number;
+}
+
+export interface ProviderStat {
+  requests: number;
+  ok: number;
+  errors: number;
+  failovers: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalMs: number;
+  avgMs: number;
+  lastError?: string;
+  lastAt?: number;
+}
+
+export interface AliasStat {
+  requests: number;
+  ok: number;
+  errors: number;
+  inputTokens: number;
+  outputTokens: number;
+}
+
+export interface StatsSnapshot {
+  startedAt: number;
+  uptimeMs: number;
+  totals: {
+    requests: number;
+    ok: number;
+    errors: number;
+    failovers: number;
+    inputTokens: number;
+    outputTokens: number;
+  };
+  providers: Record<string, ProviderStat>;
+  aliases: Record<string, AliasStat>;
+}
+
+function emptyProvider(): ProviderStat {
+  return {
+    requests: 0,
+    ok: 0,
+    errors: 0,
+    failovers: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    totalMs: 0,
+    avgMs: 0,
+  };
+}
+
+function emptyAlias(): AliasStat {
+  return { requests: 0, ok: 0, errors: 0, inputTokens: 0, outputTokens: 0 };
+}
+
+export class Stats {
+  #startedAt = Date.now();
+  #providers = new Map<string, ProviderStat>();
+  #aliases = new Map<string, AliasStat>();
+  #totals = {
+    requests: 0,
+    ok: 0,
+    errors: 0,
+    failovers: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+  };
+
+  record(e: RequestLog): void {
+    this.#totals.requests += 1;
+    if (e.status >= 200 && e.status < 300) this.#totals.ok += 1;
+    else this.#totals.errors += 1;
+    const failedOver = (e.failures?.length ?? 0) > 0;
+    if (failedOver) this.#totals.failovers += 1;
+    if (e.usage?.inputTokens) this.#totals.inputTokens += e.usage.inputTokens;
+    if (e.usage?.outputTokens) this.#totals.outputTokens += e.usage.outputTokens;
+
+    let p = this.#providers.get(e.provider);
+    if (!p) {
+      p = emptyProvider();
+      this.#providers.set(e.provider, p);
+    }
+    p.requests += 1;
+    if (e.status >= 200 && e.status < 300) p.ok += 1;
+    else {
+      p.errors += 1;
+      p.lastError = e.error ?? `HTTP ${e.status}`;
+    }
+    p.lastAt = e.ts;
+    p.failovers += e.failures?.length ?? 0;
+    p.totalMs += e.ms;
+    p.avgMs = Math.round(p.totalMs / p.requests);
+    if (e.usage?.inputTokens) p.inputTokens += e.usage.inputTokens;
+    if (e.usage?.outputTokens) p.outputTokens += e.usage.outputTokens;
+
+    if (e.alias) {
+      let a = this.#aliases.get(e.alias);
+      if (!a) {
+        a = emptyAlias();
+        this.#aliases.set(e.alias, a);
+      }
+      a.requests += 1;
+      if (e.status >= 200 && e.status < 300) a.ok += 1;
+      else a.errors += 1;
+      if (e.usage?.inputTokens) a.inputTokens += e.usage.inputTokens;
+      if (e.usage?.outputTokens) a.outputTokens += e.usage.outputTokens;
+    }
+  }
+
+  snapshot(): StatsSnapshot {
+    const providers: Record<string, ProviderStat> = {};
+    for (const [k, v] of this.#providers) providers[k] = { ...v };
+    const aliases: Record<string, AliasStat> = {};
+    for (const [k, v] of this.#aliases) aliases[k] = { ...v };
+    return {
+      startedAt: this.#startedAt,
+      uptimeMs: Date.now() - this.#startedAt,
+      totals: { ...this.#totals },
+      providers,
+      aliases,
+    };
+  }
+}
+
+/** 按天滚动的 jsonl 写入器。 */
+export class JsonlLog {
+  #dir: string;
+  #stream?: WriteStream;
+  #day = '';
+  #broken = false;
+
+  constructor(dir?: string) {
+    this.#dir = dir ?? logDir();
+  }
+
+  #file(day: string): string {
+    return join(this.#dir, `juhe-${day}.jsonl`);
+  }
+
+  #ensureStream(): WriteStream | undefined {
+    if (this.#broken) return undefined;
+    const day = new Date().toISOString().slice(0, 10);
+    if (this.#stream && day === this.#day) return this.#stream;
+    try {
+      this.#stream?.end();
+      this.#day = day;
+      this.#stream = createWriteStream(this.#file(day), { flags: 'a', mode: 0o600 });
+      this.#stream.on('error', () => {
+        this.#broken = true;
+        this.#stream = undefined;
+      });
+    } catch {
+      this.#broken = true;
+      return undefined;
+    }
+    return this.#stream;
+  }
+
+  write(entry: RequestLog): void {
+    const s = this.#ensureStream();
+    if (!s) return;
+    try {
+      s.write(`${JSON.stringify(entry)}\n`);
+    } catch {
+      /* 日志失败不得影响请求 */
+    }
+  }
+
+  close(): void {
+    this.#stream?.end();
+    this.#stream = undefined;
+  }
+}
+
+/** 组装日志 + 统计。 */
+export function createLog(dir?: string): {
+  request: (e: RequestLog) => void;
+  stats: Stats;
+  snapshot: () => StatsSnapshot;
+  close: () => void;
+} {
+  try {
+    ensureHome();
+  } catch {
+    /* 只读场景（如 doctor 的临时实例）不阻塞 */
+  }
+  const stats = new Stats();
+  const jsonl = new JsonlLog(dir);
+  return {
+    request: (e: RequestLog) => {
+      try {
+        stats.record(e);
+      } catch {
+        /* ignore */
+      }
+      jsonl.write(e);
+    },
+    stats,
+    snapshot: () => stats.snapshot(),
+    close: () => jsonl.close(),
+  };
+}
