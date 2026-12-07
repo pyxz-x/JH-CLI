@@ -1,16 +1,38 @@
-# 聚盒
+<p align="center">
+  <img src="./assets/icon.png" alt="聚盒" width="140" />
+</p>
 
-<img src="assets/icon.png" alt="" width="76" height="76" align="right">
+<h1 align="center">聚盒</h1>
 
-多上游 LLM API 网关。把中转站与官方 API 汇成一个池子：统一模型别名、跨站分摊配额、
-自动故障转移；对外只暴露一个端口，同时提供 OpenAI 与 Anthropic 两套 API。
+<p align="center">
+  多上游 LLM API 网关
+</p>
 
-命令 `juhe` · 配置 `~/.juhe/config.json` · 仓库 <https://github.com/pyxz-x/JH-CLI>
+<p align="center">
+  <img alt="Node" src="https://img.shields.io/badge/Node-%E2%89%A522.18-3c873a?style=flat-square" />
+  <img alt="Dependencies" src="https://img.shields.io/badge/dependencies-0-blue?style=flat-square" />
+  <img alt="Build step" src="https://img.shields.io/badge/build-none-blueviolet?style=flat-square" />
+  <img alt="API" src="https://img.shields.io/badge/API-OpenAI%20%7C%20Anthropic-555?style=flat-square" />
+</p>
 
-- **零依赖、零构建** —— Node ≥22.18 直接执行 TypeScript，`dependencies` 为空，无 npm install、无 build、无数据库
-- **一个端口，两种方言** —— `/v1/messages` 与 `/v1/chat/completions` 路径不冲突，一个进程全包
-- **默认监听 `0.0.0.0:28080`** —— 局域网与手机可直连，出厂即带鉴权
-- **命令行与 Web 面板共用同一份配置** —— 改动热重载生效，不需要重启
+<p align="center">
+  命令 <code>juhe</code> · 配置 <code>~/.juhe/config.json</code>
+</p>
+
+## 概览
+
+把中转站与官方 API 汇成一个池子：统一模型别名、跨站分摊配额、自动故障转移；
+对外只暴露一个端口，同时提供 OpenAI 与 Anthropic 两套 API。
+
+| 能力 | 说明 |
+| --- | --- |
+| 上游聚合 | 中转站、官方 API、自建服务填进一个池子，`weight` 加权分摊，`!` 前缀标记纯兜底 |
+| 模型别名 | 客户端只认别名，网关翻译成任意上游的真实模型名：`sonnet → relay-a:claude-sonnet-4` |
+| 故障转移 | 只对「换个上游可能就好」的错误换站，且严格限定在首字节发给客户端之前 |
+| 同端口双协议 | `/v1/messages` 与 `/v1/chat/completions` 路径不冲突，一个进程全包 |
+| 配置 | 命令行与 Web 面板共用同一份 `config.json`，改动热重载生效，不需要重启 |
+| 部署 | 零依赖零构建，一条命令起服务：`juhe serve` |
+| 默认监听 | `0.0.0.0:28080` 开箱即局域网可达，出厂自带鉴权 |
 
 ---
 
