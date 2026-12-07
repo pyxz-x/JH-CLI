@@ -15,6 +15,14 @@
   --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
 }
 *{box-sizing:border-box}
+/*
+ * hidden 属性必须真的能藏住东西。
+ * 浏览器对 [hidden] 的默认样式来自 **UA 样式表**，而作者样式永远优先 ——
+ * 所以只要哪个元素自己写了 display（比如 #login 的 display:grid），
+ * hidden 就会被静默压掉，出现「登录页和面板同时显示」这种怪象。
+ * 这里用 !important 明确把这条规则拉回作者层，一劳永逸。
+ */
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--fg);
   font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
 .mono{font-family:var(--mono)}

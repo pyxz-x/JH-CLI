@@ -188,6 +188,32 @@ test('面板引用的就是网关提供的图标（链接真实可达）', async
   }
 });
 
+test('登录页与面板互斥：hidden 在作者样式层也必须真的能藏住', () => {
+  const html = readFileSync(join(import.meta.dirname, '../src/web/ui.html'), 'utf8');
+
+  // 曾经的真 bug：#login 上写了 display:grid，而 [hidden]{display:none} 来自
+  // **UA 样式表** —— 作者样式优先级更高，于是 hidden 被静默压掉，
+  // 登录之后登录页照样渲染，和面板叠在同一页。
+  // 必须有一条作者层的 [hidden] 规则兜住，否则任何自带 display 的元素都会复发。
+  assert.match(
+    html,
+    /\[hidden\]\s*\{[^}]*display\s*:\s*none/i,
+    '缺少作者层的 [hidden] 规则 —— 自带 display 的元素会压掉 hidden',
+  );
+
+  // 两个容器各一个，且初始都是 hidden（否则未登录时会闪出面板）
+  assert.match(html, /<div id="login" hidden>/, '登录容器必须初始隐藏');
+  assert.match(html, /<div id="app" hidden>/, '面板容器必须初始隐藏');
+  assert.equal((html.match(/<div id="login"/g) ?? []).length, 1);
+  assert.equal((html.match(/<div id="app"/g) ?? []).length, 1);
+
+  // 切换时两边都要显式设置，不能只设一个
+  const toggles = html.match(/\$\('#(login|app)'\)\.hidden\s*=/g) ?? [];
+  assert.ok(toggles.length >= 2, `只找到 ${toggles.length} 处 hidden 赋值，登录/面板应当成对切换`);
+  assert.ok(html.includes("$('#login').hidden"), '必须在切换里显式设置 #login');
+  assert.ok(html.includes("$('#app').hidden"), '必须在切换里显式设置 #app');
+});
+
 /* ------------------------------------------------------------------ *
  * 鉴权
  * ------------------------------------------------------------------ */
