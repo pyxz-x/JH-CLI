@@ -23,12 +23,14 @@ import { dirname } from 'node:path';
 import type { AddressInfo } from 'node:net';
 
 import type { Candidate, Config, GatewayKey, WireProtocol } from './types.ts';
-import { configPath, loadConfig, validateConfig } from './config.ts';
+import { configPath, configWarnings, loadConfig, saveConfig, validateConfig } from './config.ts';
 import { LimiterRegistry } from './limit.ts';
-import { createLog, type RequestLog, type StatsSnapshot } from './log.ts';
+import { createLog, readRequestLogs, type RequestLog, type StatsSnapshot } from './log.ts';
 import { StreamMeter, errorMessageFromJson, usageFromJson } from './meter.ts';
 import { AbortedError, availableModels, classifyUpstreamFailure, dispatch, resolveCandidates, type AttemptResult } from './router.ts';
 import { adapterForPath } from './adapters/index.ts';
+import { handleAdmin, uiPage, type AdminApi, type AdminSnapshot } from './web.ts';
+import { probeAll } from './probe.ts';
 import {
   errorResponse,
   extractUpstreamMessage,
@@ -74,15 +76,31 @@ function normalizePath(p: string): string {
   return p;
 }
 
-/** 路径 + 请求头 → 入口方言。 */
+const OPENAI_AMBIENT = new Set(['openai']);
+
+/**
+ * 判定入口方言。
+ *
+ * 铁律：**路径能定位方言时就只听路径的**。靠请求头猜方言非常危险 ——
+ * 很多 OpenAI 客户端也用 `x-api-key` 而不是 `Authorization: Bearer`，
+ * 一旦拿它当信号，那些客户端请求 `/v1/chat/completions` 就会被当成
+ * Anthropic 方言处理，得到一个无法解析的响应体。
+ *
+ * 只有没有方言特征的路径（`/v1/models`、`/stats` 等）才退而看请求头。
+ */
 export function protocolForPath(path: string, req?: IncomingMessage): WireProtocol {
   if (path.startsWith('/v1/messages')) return 'anthropic';
+
+  const adapter = adapterForPath(path);
+  if (adapter) return adapter.id;
+
   if (req) {
-    // Claude Code 会在每个请求上带 anthropic-version；用 x-api-key 且无 Bearer 也是信号。
+    // Claude Code 每条请求都带 anthropic-version；这是比 x-api-key 可靠得多的信号。
     if (req.headers['anthropic-version'] !== undefined) return 'anthropic';
     const authz = req.headers.authorization;
     if (req.headers['x-api-key'] !== undefined && authz === undefined) return 'anthropic';
   }
+  void OPENAI_AMBIENT;
   return 'openai';
 }
 
@@ -147,6 +165,43 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   const host = opts.host ?? cfg.host;
   const port = opts.port ?? cfg.port;
 
+  /** 留一份已生效配置的指纹，用以识别「配置文件的改动就是自己写的」。 */
+  let appliedFingerprint = JSON.stringify(cfg);
+
+  /**
+   * 校验 + 落盘 + 立即生效。
+   *
+   * Web 面板与热重载共走这一条路径 —— 所以「网页改的」与「手改文件」
+   * 行为完全一致，不存在两套生效逻辑。校验不过就一概不写。
+   */
+  function applyConfig(next: Config): { ok: boolean; errors: string[]; warnings: string[] } {
+    const problems = validateConfig(next);
+    if (problems.length > 0) return { ok: false, errors: problems, warnings: [] };
+    try {
+      saveConfig(next);
+    } catch (e) {
+      return { ok: false, errors: [`写入配置文件失败：${(e as Error).message}`], warnings: [] };
+    }
+    cfg = next;
+    appliedFingerprint = JSON.stringify(next);
+    return { ok: true, errors: [], warnings: configWarnings(next) };
+  }
+
+  // listen 之后才知道真实端口（port=0 时尤其重要），先给个占位。
+  let boundAddress = { host, port };
+
+  const adminApi: AdminApi = {
+    getConfig: () => cfg,
+    applyConfig,
+    snapshot: (): AdminSnapshot => ({
+      ...log.snapshot(),
+      limiters: limiters.snapshot(),
+      bind: { host: boundAddress.address, port: boundAddress.port },
+    }),
+    probe: (only) => probeAll(cfg.providers, only),
+    logs: (n) => readRequestLogs(7).slice(-n),
+  };
+
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const startedAt = Date.now();
     const path = normalizePath((req.url ?? '/').split('?')[0] ?? '/');
@@ -178,11 +233,52 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       sendJson(res, 200, { ...log.snapshot(), limiters: limiters.snapshot() });
       return;
     }
+
+    // ---- Web 面板外壳（故意不鉴权，浏览器才能弹出登录框） ----
+    if (
+      (path === '/' || path === '/ui' || path === '/panel') &&
+      (req.method === 'GET' || req.method === 'HEAD')
+    ) {
+      await sendResponse(res, uiPage(), { protocol: 'openai' });
+      return;
+    }
+
     // ---- 鉴权 ----
     const key = authenticate(req, cfg);
     if (key === undefined) {
       const r = errorResponse(401, '网关密钥无效或缺失（x-api-key / Authorization: Bearer）', protocol);
       await sendResponse(res, r, { protocol });
+      return;
+    }
+
+    // ---- Web 管理 API ----
+    if (path === '/api' || path.startsWith('/api/')) {
+      let adminBody: unknown;
+      if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'DELETE') {
+        const rawApi = await readBody(req).catch(() => undefined);
+        if (rawApi === undefined) {
+          await sendResponse(res, errorResponse(413, '请求体过大', 'openai'), { protocol: 'openai' });
+          return;
+        }
+        if (rawApi.length > 0) {
+          try {
+            adminBody = JSON.parse(rawApi.toString('utf8'));
+          } catch {
+            await sendResponse(res, errorResponse(400, '请求体不是合法 JSON', 'openai'), {
+              protocol: 'openai',
+            });
+            return;
+          }
+        }
+      }
+      const adminRes = await handleAdmin({
+        method: req.method ?? 'GET',
+        path,
+        query: new URL(req.url ?? '/', 'http://localhost').searchParams,
+        body: adminBody,
+        api: adminApi,
+      });
+      await sendResponse(res, adminRes, { protocol: 'openai' });
       return;
     }
 
@@ -393,9 +489,10 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   });
 
   const addr = server.address() as AddressInfo;
+  boundAddress = { host: addr.address, port: addr.port };
   const displayHost = addr.address === '::' || addr.address === '0.0.0.0' ? '127.0.0.1' : addr.address;
   const url = `http://${displayHost}:${addr.port}`;
-  say(`juhe listening on http://${addr.address}:${addr.port}`);
+  say(`聚盒 listening on http://${addr.address}:${addr.port}`);
 
   // ---- 配置热重载 ----
   // 调路由/换成上游时不该被迫重启服务，尤其是编辑器已经连在上面的时候。
@@ -411,17 +508,22 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         timer = setTimeout(() => {
           try {
             const next = loadConfig();
+            // Web 面板改配置时会先自己 applyConfig 并记下指纹；
+            // 监视器随后被同一份内容触发，这里跳过，避免重复播报。
+            const fingerprint = JSON.stringify(next);
+            if (fingerprint === appliedFingerprint) return;
             const problems = validateConfig(next);
             if (problems.length > 0) {
-              say(`juhe 配置未生效：${problems[0]}`);
+              say(`聚盒 配置未生效：${problems[0]}`);
               return;
             }
             cfg = next;
+            appliedFingerprint = fingerprint;
             say(
-              `juhe 已重载配置（${next.providers.length} 个上游 / ${next.routes.length} 条路由）`,
+              `聚盒 已重载配置（${next.providers.length} 个上游 / ${next.routes.length} 条路由）`,
             );
           } catch (e) {
-            say(`juhe 配置重载失败：${(e as Error).message}`);
+            say(`聚盒 配置重载失败：${(e as Error).message}`);
           }
         }, 250);
       });

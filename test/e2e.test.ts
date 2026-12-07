@@ -510,6 +510,28 @@ test('/v1/models 按入口方言返回别名', async () => {
   }
 });
 
+test('方言只认路径，不认请求头：用 x-api-key 打 /v1/chat/completions 也必须是 OpenAI 方言', async () => {
+  const h = await bringUp();
+  try {
+    // 很多 OpenAI 客户端用 x-api-key 而不是 Authorization: Bearer。
+    // 曾经这里会「因为看到 x-api-key 就当成 Anthropic 入口」，
+    // 结果对一个 OpenAI 请求做 anthropic→openai 反向转换，返回空内容。
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': 'whatever' },
+      body: JSON.stringify({ model: 'gpt', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.object, 'chat.completion');
+    assert.equal(json.id, 'chatcmpl-mock', 'id 应为上游原样透传，而不是被转换器重写的');
+    assert.match(json.choices[0].message.content, /echo: hi/);
+    assert.equal(json.usage.prompt_tokens, 17);
+  } finally {
+    await h.close();
+  }
+});
+
 test('providerId:model 显式路由绕过别名', async () => {
   const h = await bringUp();
   try {

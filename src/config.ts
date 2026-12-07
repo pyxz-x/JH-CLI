@@ -142,8 +142,10 @@ export function configExists(): boolean {
 export function validateConfig(cfg: Config): string[] {
   const out: string[] = [];
 
-  if (!Number.isInteger(cfg.port) || cfg.port <= 0 || cfg.port > 65535) {
-    out.push(`port 非法: ${String(cfg.port)}`);
+  if (!Number.isInteger(cfg.port) || cfg.port < 0 || cfg.port > 65535) {
+    // 0 是合法值：意思是「让系统挑一个空闲端口」。
+    // 不把它当合法会让 --port 0 起来后整个 Web 面板写不进任何东西。
+    out.push(`port 非法: ${String(cfg.port)}（应为 0-65535，0 表示自动选空闲端口）`);
   }
   if (cfg.auth !== 'none' && cfg.auth !== 'key') {
     out.push(`auth 只能是 'none' 或 'key'，当前 ${String(cfg.auth)}`);
@@ -253,6 +255,20 @@ export function upsertProvider(cfg: Config, p: ProviderConfig): Config {
   return { ...cfg, providers };
 }
 
+/**
+ * 用完整对象**替换**同 id 的 provider（不合并，不存在的 id 则追加）。
+ *
+ * 与 upsertProvider 的区别很关键：合并语义下「删除一个字段」无法表达 ——
+ * 提交 apiKey:'' 想清空密钥，合并后旧密钥会活下来。
+ * Web 面板提交的是完整表单，所以必须走替换语义。
+ */
+export function replaceProvider(cfg: Config, p: ProviderConfig): Config {
+  const providers = cfg.providers.some((x) => x.id === p.id)
+    ? cfg.providers.map((x) => (x.id === p.id ? p : x))
+    : [...cfg.providers, p];
+  return { ...cfg, providers };
+}
+
 export function removeProvider(cfg: Config, id: string): Config {
   return {
     ...cfg,
@@ -283,6 +299,41 @@ export function setRoute(
 
 export function removeRoute(cfg: Config, alias: string): Config {
   return { ...cfg, routes: cfg.routes.filter((r) => r.alias !== alias) };
+}
+
+/**
+ * 新增或覆盖一把网关密钥。
+ *
+ * 顺带把 auth 从 'none' 切到 'key' —— 新建密钥的人显然想用密钥，
+ * 留 auth='none' 会让这把钥匙形同装饰。CLI 与 Web 共用这一条语义。
+ */
+export function setKey(cfg: Config, key: GatewayKey): Config {
+  const keys = cfg.keys.some((k) => k.name === key.name)
+    ? cfg.keys.map((k) => (k.name === key.name ? key : k))
+    : [...cfg.keys, key];
+  return { ...cfg, keys, auth: cfg.auth === 'none' ? 'key' : cfg.auth };
+}
+
+export function removeKeyByName(cfg: Config, name: string): Config {
+  return { ...cfg, keys: cfg.keys.filter((k) => k.name !== name) };
+}
+
+/** 改监听地址 / 鉴权模式 / 默认参数。纯函数。 */
+export function updateSettings(
+  cfg: Config,
+  patch: {
+    host?: string;
+    port?: number;
+    auth?: Config['auth'];
+    defaults?: Partial<Config['defaults']>;
+  },
+): Config {
+  const next: Config = { ...cfg };
+  if (patch.host !== undefined) next.host = patch.host;
+  if (patch.port !== undefined) next.port = patch.port;
+  if (patch.auth !== undefined) next.auth = patch.auth;
+  if (patch.defaults !== undefined) next.defaults = { ...cfg.defaults, ...patch.defaults };
+  return next;
 }
 
 /**

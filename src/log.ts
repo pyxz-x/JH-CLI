@@ -5,7 +5,7 @@
  * 写入必须是非阻塞且**绝不因日志失败而影响请求**。
  */
 
-import { createWriteStream, type WriteStream } from 'node:fs';
+import { createWriteStream, existsSync, readFileSync, readdirSync, statSync, type WriteStream } from 'node:fs';
 import { join } from 'node:path';
 import { ensureHome, logDir } from './config.ts';
 import type { AttemptRecord, Usage } from './types.ts';
@@ -231,4 +231,44 @@ export function createLog(dir?: string): {
     snapshot: () => stats.snapshot(),
     close: () => jsonl.close(),
   };
+}
+
+/**
+ * 把 jsonl 日志读回来（最近 days 天，时间升序）。
+ *
+ * CLI 的 `juhe stats` / `juhe logs` 与 Web 的 /api/logs 共用这一份实现 ——
+ * 两边各自解析日志必然会漂移。
+ */
+export function readRequestLogs(days = 7, dir?: string): RequestLog[] {
+  const base = dir ?? logDir();
+  if (!existsSync(base)) return [];
+  const files = readdirSync(base)
+    .filter((f) => f.startsWith('juhe-') && f.endsWith('.jsonl'))
+    .sort()
+    .slice(-Math.max(1, days));
+
+  const out: RequestLog[] = [];
+  for (const f of files) {
+    const full = join(base, f);
+    try {
+      if (!statSync(full).isFile()) continue;
+    } catch {
+      continue;
+    }
+    let text: string;
+    try {
+      text = readFileSync(full, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const line of text.split('\n')) {
+      if (line.trim() === '') continue;
+      try {
+        out.push(JSON.parse(line) as RequestLog);
+      } catch {
+        // 写入过程中被读到的半行，跳过
+      }
+    }
+  }
+  return out;
 }

@@ -1,0 +1,762 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>聚盒 · 面板</title>
+<style>
+:root{
+  --bg:#0f1115; --panel:#171a21; --panel2:#1d2129; --line:#272c37;
+  --fg:#e8ebf1; --dim:#8b93a7; --accent:#5b9dff; --ok:#3fb950; --warn:#d29922; --err:#f85149;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.mono{font-family:var(--mono)}
+button,input,select,textarea{font:inherit;color:inherit}
+a{color:var(--accent)}
+
+/* ---------- 登录 ---------- */
+#login{min-height:100vh;display:grid;place-items:center;padding:24px}
+#login form{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+  padding:26px;width:min(400px,100%);display:grid;gap:12px}
+#login h1{margin:0;font-size:19px;letter-spacing:.02em}
+#login p{margin:0;color:var(--dim);font-size:13px}
+
+/* ---------- 骨架 ---------- */
+header{position:sticky;top:0;z-index:20;background:rgba(15,17,21,.92);backdrop-filter:blur(8px);
+  border-bottom:1px solid var(--line);padding:10px 18px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.brand{font-weight:700;letter-spacing:.04em}
+.addr{font-family:var(--mono);font-size:12px;color:var(--dim)}
+.metrics{display:flex;gap:14px;font-size:12px;color:var(--dim);flex-wrap:wrap}
+.metrics b{color:var(--fg);font-weight:600}
+.spacer{flex:1}
+nav{display:flex;gap:2px;padding:0 18px;border-bottom:1px solid var(--line);
+  position:sticky;top:51px;z-index:19;background:var(--bg)}
+nav button{background:none;border:0;border-bottom:2px solid transparent;padding:9px 13px;
+  color:var(--dim);cursor:pointer}
+nav button:hover{color:var(--fg)}
+nav button[aria-selected=true]{color:var(--fg);border-bottom-color:var(--accent)}
+main{padding:16px 18px 60px}
+.view{display:none}
+.view.on{display:block}
+
+/* ---------- 控件 ---------- */
+button.btn{background:var(--panel2);border:1px solid var(--line);border-radius:7px;
+  padding:5px 11px;cursor:pointer;white-space:nowrap}
+button.btn:hover{border-color:#3b4252;background:#242a35}
+button.btn:disabled{opacity:.45;cursor:not-allowed}
+button.primary{background:var(--accent);border-color:var(--accent);color:#08111f;font-weight:600}
+button.primary:hover{background:#74adff}
+button.danger:hover{border-color:var(--err);color:var(--err)}
+button.link{background:none;border:0;padding:2px 4px;color:var(--dim);cursor:pointer}
+button.link:hover{color:var(--fg)}
+button.link.danger:hover{color:var(--err)}
+input,select,textarea{background:#12151b;border:1px solid var(--line);border-radius:7px;padding:6px 9px;width:100%}
+input:focus,select:focus,textarea:focus{outline:0;border-color:var(--accent)}
+textarea{font-family:var(--mono);font-size:12px;resize:vertical}
+label{display:grid;gap:4px;font-size:12px;color:var(--dim)}
+label > span b{color:var(--fg);font-weight:600}
+input[type=checkbox]{width:auto}
+.chk{display:flex;align-items:center;gap:8px;color:var(--fg);font-size:13px}
+.hint{color:var(--dim);font-size:12px}
+.row{display:flex;gap:10px;align-items:flex-end}
+.row > *{flex:1}
+.row > .fit{flex:0 0 auto}
+
+/* ---------- 表格 ---------- */
+.scroll{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+table{border-collapse:collapse;width:100%;min-width:760px}
+th,td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--line);vertical-align:middle;white-space:nowrap}
+th{font-size:11px;color:var(--dim);font-weight:600;letter-spacing:.04em;text-transform:uppercase;
+  background:var(--panel2);position:sticky;top:0}
+tbody tr:last-child td{border-bottom:0}
+tbody tr:hover{background:#1b1f27}
+td.ops{text-align:right}
+td.trunc{max-width:280px;overflow:hidden;text-overflow:ellipsis}
+
+.badge{display:inline-block;padding:1px 7px;border-radius:99px;font-size:11px;
+  border:1px solid var(--line);background:var(--panel2);color:var(--dim)}
+.badge.oa{color:#7ee787;border-color:#26512f}
+.badge.an{color:#ffa657;border-color:#5a3a15}
+.badge.off{color:var(--dim)}
+.badge.on{color:var(--ok);border-color:#26512f}
+.badge.err{color:var(--err);border-color:#5c2320}
+.badge.warn{color:var(--warn);border-color:#54430f}
+.dot{display:inline-block;width:7px;height:7px;border-radius:99px;background:#3b4252;margin-right:6px}
+.dot.ok{background:var(--ok)} .dot.bad{background:var(--err)}
+.num{font-family:var(--mono);font-size:12px;color:var(--dim)}
+.empty{padding:26px;text-align:center;color:var(--dim)}
+.toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap}
+.toolbar .hint{margin-left:auto}
+
+/* ---------- 路由 ---------- */
+.routes{display:grid;gap:8px}
+.route{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 13px;
+  display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.route .alias{font-weight:600;font-family:var(--mono)}
+.chain{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.tgt{font-family:var(--mono);font-size:12px;border:1px solid var(--line);background:var(--panel2);
+  border-radius:7px;padding:2px 8px}
+.tgt.fb{border-color:#54430f;color:var(--warn)}
+.tgt i{font-style:normal;color:var(--dim);margin-left:5px}
+.arrow{color:var(--dim)}
+
+/* ---------- 弹窗 / 提示 ---------- */
+.backdrop{position:fixed;inset:0;background:rgba(0,0,0,.6);display:grid;place-items:center;
+  padding:24px;z-index:50;overflow:auto}
+.modal{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+  width:min(620px,100%);max-height:88vh;overflow:auto}
+.modal h2{margin:0;padding:14px 18px;border-bottom:1px solid var(--line);font-size:15px;
+  position:sticky;top:0;background:var(--panel);z-index:2}
+.modal .body{padding:16px 18px;display:grid;gap:13px}
+.modal .foot{padding:13px 18px;border-top:1px solid var(--line);display:flex;gap:8px;
+  justify-content:flex-end;position:sticky;bottom:0;background:var(--panel)}
+details{border:1px solid var(--line);border-radius:8px;padding:8px 11px}
+details summary{cursor:pointer;color:var(--dim);font-size:12px}
+details .body{display:grid;gap:11px;padding-top:11px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:11px}
+@media(max-width:620px){.grid2{grid-template-columns:1fr}}
+#toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:80;
+  display:grid;gap:8px;justify-items:center;pointer-events:none}
+.toast{background:var(--panel2);border:1px solid var(--line);border-radius:8px;
+  padding:9px 15px;font-size:13px;max-width:min(680px,92vw)}
+.toast.ok{border-color:#26512f} .toast.err{border-color:#5c2320;color:#ffb3ae}
+.toast.warn{border-color:#54430f;color:#f0d38a}
+.keybox{font-family:var(--mono);font-size:13px;background:#12151b;border:1px solid var(--line);
+  border-radius:8px;padding:11px;word-break:break-all;user-select:all}
+</style>
+</head>
+<body>
+
+<!-- 登录 -->
+<div id="login" hidden>
+  <form id="login-form">
+    <h1>聚盒</h1>
+    <p>此网关已开启鉴权。输入网关密钥进入面板。</p>
+    <label><span>网关密钥</span><input id="login-key" type="password" autocomplete="off" placeholder="juhe_..."></label>
+    <button class="btn primary" type="submit">进入</button>
+    <p class="hint">密钥只存在本机浏览器 localStorage。忘了就跑 <span class="mono">juhe key ls --reveal</span>。</p>
+  </form>
+</div>
+
+<!-- 主界面 -->
+<div id="app" hidden>
+  <header>
+    <span class="brand">聚盒</span>
+    <span class="addr" id="addr"></span>
+    <span class="metrics" id="metrics"></span>
+    <span class="spacer"></span>
+    <button class="btn" id="btn-refresh">刷新</button>
+    <button class="btn" id="btn-settings">设置</button>
+    <button class="btn" id="btn-logout">退出</button>
+  </header>
+  <nav id="tabs"></nav>
+  <main>
+    <section class="view" data-view="provider"></section>
+    <section class="view" data-view="route"></section>
+    <section class="view" data-view="key"></section>
+  </main>
+</div>
+
+<div id="toast"></div>
+
+<script>
+'use strict';
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const KEYS = 'juhe_key';
+const TABS = [['provider', '上游'], ['route', '路由'], ['key', '密钥']];
+
+let S = null;          // GET /api/state
+let TAB = 'provider';
+let PROBE = {};        // id -> 探活结果
+let POLL = null;
+
+/* ---------------- 网络 ---------------- */
+
+async function api(method, path, body) {
+  const h = {};
+  const k = localStorage.getItem(KEYS);
+  if (k) h['x-api-key'] = k;
+  if (body !== undefined) h['content-type'] = 'application/json';
+  let res;
+  try {
+    res = await fetch(path, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) });
+  } catch (e) {
+    throw new Error('连不上网关进程：' + e.message);
+  }
+  const text = await res.text();
+  let json;
+  try { json = JSON.parse(text); } catch { json = undefined; }
+  if (res.status === 401) { askLogin(true); throw new Error('鉴权失败，请重新输入网关密钥'); }
+  if (!res.ok) {
+    const msg = (json && json.errors && json.errors.length) ? json.errors.join('；')
+      : (json && json.error && json.error.message) || text.slice(0, 200) || ('HTTP ' + res.status);
+    throw new Error(msg);
+  }
+  return json;
+}
+
+function toast(msg, kind = 'ok', ms = 2600) {
+  const el = document.createElement('div');
+  el.className = 'toast ' + kind;
+  el.textContent = msg;
+  $('#toast').appendChild(el);
+  setTimeout(() => el.remove(), ms);
+}
+const fail = (e) => toast(e && e.message ? e.message : String(e), 'err', 5200);
+
+/* ---------------- 弹窗 ---------------- */
+
+let onSubmit = null;
+function modal(title, bodyHtml, submitLabel) {
+  closeModal();
+  const back = document.createElement('div');
+  back.className = 'backdrop';
+  back.innerHTML = '<form class="modal" novalidate><h2>' + esc(title) + '</h2>'
+    + '<div class="body">' + bodyHtml + '</div>'
+    + '<div class="foot">'
+    + (submitLabel ? '<button type="button" class="btn" data-cancel>取消</button>'
+        + '<button type="submit" class="btn primary">' + esc(submitLabel) + '</button>' : '')
+    + '</div></form>';
+  document.body.appendChild(back);
+  const form = $('form', back);
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    if (!onSubmit) return;
+    const btns = $$('button', form);
+    btns.forEach((b) => { b.disabled = true; });
+    try { await onSubmit(form, back); } finally { btns.forEach((b) => { b.disabled = false; }); }
+  });
+  back.addEventListener('click', (ev) => {
+    if (ev.target === back || ev.target.hasAttribute('data-cancel')) closeModal();
+    if (ev.target.hasAttribute('data-copy')) {
+      const t = $('.keybox', back);
+      navigator.clipboard?.writeText(t.textContent).then(
+        () => toast('已复制'), () => { const r = document.createRange(); r.selectNode(t); getSelection().removeAllRanges(); getSelection().addRange(r); toast('已选中，请手动复制', 'warn'); }
+      );
+    }
+  });
+  document.addEventListener('keydown', escClose);
+  const first = $('input:not([type=hidden]),select,textarea', form);
+  if (first) setTimeout(() => first.focus(), 30);
+  return form;
+}
+function escClose(ev) { if (ev.key === 'Escape') closeModal(); }
+function closeModal() {
+  $$('.backdrop').forEach((b) => b.remove());
+  document.removeEventListener('keydown', escClose);
+  onSubmit = null;
+}
+
+const F = (name, label, value, opts = {}) =>
+  '<label><span>' + label + (opts.hint ? ' <span class="hint">' + opts.hint + '</span>' : '') + '</span>'
+  + '<input name="' + name + '" value="' + esc(value ?? '') + '"'
+  + (opts.type ? ' type="' + opts.type + '"' : '')
+  + (opts.placeholder ? ' placeholder="' + esc(opts.placeholder) + '"' : '')
+  + (opts.mono ? ' class="mono"' : '') + '></label>';
+
+const val = (form, n) => { const e = form.elements[n]; return e ? String(e.value).trim() : ''; };
+const num = (form, n) => { const v = val(form, n); return v === '' ? undefined : Number(v); };
+const chk = (form, n) => !!(form.elements[n] && form.elements[n].checked);
+
+function collectProviders(p) {                       // 供下拉使用
+  return p.map((x) => '<option value="' + esc(x.id) + '">' + esc(x.id) + '</option>').join('');
+}
+const hasProvider = (list, id) => list.some((p) => p.id === id);
+
+/* ---------------- 渲染 ---------------- */
+
+const fmt = (n) => (n >= 10000 ? (n / 1000).toFixed(1) + 'k' : String(n ?? 0));
+const short = (u) => { const s = Math.floor(u / 1000); if (s < 60) return s + 's';
+  const m = Math.floor(s / 60); return m < 60 ? m + 'm' : Math.floor(m / 60) + 'h' + (m % 60) + 'm'; };
+
+function render() {
+  if (!S) return;
+  $('#addr').textContent = (S.listenHost ?? S.host) + ':' + (S.listenPort ?? S.port);
+  const t = S.stats.totals;
+  const rate = t.requests ? Math.round((t.ok / t.requests) * 100) + '%' : '—';
+  $('#metrics').innerHTML =
+    '<span><b>' + t.requests + '</b> 请求</span>'
+    + '<span><b>' + rate + '</b> 成功</span>'
+    + (t.failovers ? '<span class="badge warn">故障转移 ' + t.failovers + '</span>' : '')
+    + '<span><b>' + fmt(t.inputTokens) + '</b>↑ <b>' + fmt(t.outputTokens) + '</b>↓</span>'
+    + (S.auth === 'none' ? '<span class="badge err">未鉴权</span>' : '');
+  $('#tabs').innerHTML = TABS.map(([k, label]) =>
+    '<button data-tab="' + k + '" aria-selected="' + (TAB === k) + '">' + label + '</button>').join('');
+  $$('.view').forEach((v) => v.classList.toggle('on', v.dataset.view === TAB));
+
+  const banners = [];
+  for (const e of S.errors) banners.push('<div class="toast err">' + esc(e) + '</div>');
+  for (const w of S.warnings) banners.push('<div class="toast warn">' + esc(w) + '</div>');
+
+  if (TAB === 'provider') renderProviders(banners);
+  if (TAB === 'route') renderRoutes(banners);
+  if (TAB === 'key') renderKeys(banners);
+}
+
+const banner = (b) => b.length ? '<div style="display:grid;gap:8px;margin-bottom:12px">' + b.join('') + '</div>' : '';
+
+function renderProviders(banners) {
+  const rows = S.providers.map((p) => {
+    const pr = PROBE[p.id];
+    const dot = pr ? '<span class="dot ' + (pr.ok ? 'ok' : 'bad') + '"></span>' : '<span class="dot"></span>';
+    const st = p.runtime && p.runtime.stat;
+    const br = p.runtime && p.runtime.breaker;
+    const brBadge = br && br.state === 'open'
+      ? '<span class="badge err">熔断 ' + Math.ceil(br.retryInMs / 1000) + 's</span>'
+      : br && br.state === 'half-open' ? '<span class="badge warn">半开</span>' : '';
+    const inflight = p.runtime && (p.runtime.inFlight || p.runtime.queued)
+      ? '<span class="num">' + p.runtime.inFlight + '/' + p.runtime.queued + '</span>' : '<span class="num">—</span>';
+    const req = st ? '<span class="num">' + st.requests + ' · ' + Math.round((st.ok / st.requests) * 100) + '%'
+        + (st.failovers ? ' ⇄' + st.failovers : '') + '</span>' : '<span class="num">—</span>';
+    const ms = st ? '<span class="num">' + st.avgMs + 'ms</span>' : '<span class="num">—</span>';
+    const probeCell = pr
+      ? (pr.ok ? '<span class="num">' + pr.ms + 'ms · ' + (pr.models ? pr.models.length : 0) + ' 模型</span>'
+               : '<span class="badge err" title="' + esc(pr.error) + '">不通</span>')
+      : '';
+    return '<tr>'
+      + '<td>' + dot + '<b class="mono">' + esc(p.id) + '</b>'
+        + (p.note ? '<div class="hint">' + esc(p.note) + '</div>' : '') + '</td>'
+      + '<td><span class="badge ' + (p.type === 'openai' ? 'oa' : 'an') + '">' + p.type + '</span></td>'
+      + '<td class="trunc mono" title="' + esc(p.baseUrl) + '">' + esc(p.baseUrl) + '</td>'
+      + '<td>' + (p.hasKey ? '<span class="num" title="真密钥不回传">' + esc(p.keyDisplay) + '</span>'
+                           : '<span class="badge err">无密钥</span>') + '</td>'
+      + '<td><span class="num">' + (p.concurrency ?? S.defaults.concurrency) + ' / ' + (p.rpm ?? '不限') + '</span></td>'
+      + '<td>' + req + '</td><td>' + ms + '</td><td>' + inflight + '</td>'
+      + '<td>' + probeCell + '</td>'
+      + '<td>' + (p.enabled ? '<span class="badge on">启用</span>'
+                            : '<span class="badge off">停用</span>') + ' ' + brBadge + '</td>'
+      + '<td class="ops">'
+        + '<button class="link" data-act="edit" data-id="' + esc(p.id) + '">编辑</button>'
+        + '<button class="link" data-act="toggle" data-id="' + esc(p.id) + '">' + (p.enabled ? '停用' : '启用') + '</button>'
+        + '<button class="link" data-act="copy" data-id="' + esc(p.id) + '">复制</button>'
+        + '<button class="link danger" data-act="del" data-id="' + esc(p.id) + '">删除</button>'
+      + '</td></tr>';
+  }).join('');
+
+  $('[data-view=provider]').innerHTML = banner(banners)
+    + '<div class="toolbar">'
+    + '<button class="btn primary" data-act="add">添加上游</button>'
+    + '<button class="btn" data-act="probeAll">全部探活</button>'
+    + '<span class="hint">' + S.providers.length + ' 个上游 · 点「编辑」改密钥，密钥从不回传到面板</span>'
+    + '</div>'
+    + '<div class="scroll">' + (S.providers.length
+      ? '<table><thead><tr><th>ID</th><th>方言</th><th>Base URL</th><th>密钥</th><th>并发/RPM</th>'
+        + '<th>请求</th><th>延迟</th><th>在途/排队</th><th>探活</th><th>状态</th><th></th></tr></thead><tbody>'
+        + rows + '</tbody></table>'
+      : '<div class="empty">还没有上游。点「添加上游」把中转站或官方 API 加进来。</div>') + '</div>';
+}
+
+function renderRoutes(banners) {
+  const uniq = [...new Set(S.providers.map((p) => p.id))];
+  const blocks = S.routes.map((r) => {
+    const chain = r.targets.map((t, i) =>
+      (i ? '<span class="arrow">→</span>' : '')
+      + '<span class="tgt' + (t.fallbackOnly ? ' fb' : '') + '">' + esc(t.provider) + ':' + esc(t.model)
+      + (t.fallbackOnly ? '<i>兜底</i>' : t.weight !== 1 ? '<i>×' + t.weight + '</i>' : '') + '</span>').join('');
+    return '<div class="route">'
+      + '<span class="alias">' + esc(r.alias) + '</span>'
+      + '<span class="badge">' + (r.strategy === 'priority' ? '按顺序' : '加权分摊') + '</span>'
+      + '<span class="chain">' + chain + '</span>'
+      + '<span class="spacer"></span>'
+      + '<button class="link" data-act="redit" data-alias="' + esc(r.alias) + '">编辑</button>'
+      + '<button class="link danger" data-act="rdel" data-alias="' + esc(r.alias) + '">删除</button>'
+      + '</div>';
+  }).join('');
+
+  $('[data-view=route]').innerHTML = banner(banners)
+    + '<div class="toolbar">'
+    + '<button class="btn primary" data-act="radd">新增路由</button>'
+    + '<span class="hint">客户端只认别名；候选按顺序故障转移，<span class="tgt fb">兜底</span> 永不主动选中'
+    + (uniq.length ? '' : ' · 还没有上游') + '</span></div>'
+    + (S.routes.length ? '<div class="routes">' + blocks + '</div>'
+      : '<div class="scroll"><div class="empty">还没有别名路由。客户端直接填 <span class="mono">上游id:模型名</span> 也能用。</div></div>');
+}
+
+function renderKeys(banners) {
+  const rows = S.keys.map((k) => '<tr>'
+    + '<td><b>' + esc(k.name) + '</b></td>'
+    + '<td class="mono num">' + esc(k.keyDisplay) + '</td>'
+    + '<td>' + (k.allow.length ? esc(k.allow.join('、')) : '<span class="hint">全部</span>') + '</td>'
+    + '<td>' + (k.disabled ? '<span class="badge off">停用</span>' : '<span class="badge on">启用</span>') + '</td>'
+    + '<td class="ops"><button class="link danger" data-act="kdel" data-name="' + esc(k.name) + '">删除</button></td>'
+    + '</tr>').join('');
+
+  $('[data-view=key]').innerHTML = banner(banners)
+    + '<div class="toolbar">'
+    + '<button class="btn primary" data-act="kadd">新建密钥</button>'
+    + '<span class="hint">发给客户端用（Claude Code、OpenAI 兼容客户端），不是上游密钥 · 完整密钥只在新建后显示一次</span>'
+    + '</div>'
+    + '<div class="scroll"><table style="min-width:600px"><thead><tr><th>名字</th><th>密钥</th>'
+    + '<th>允许模型</th><th>状态</th><th></th></tr></thead><tbody>'
+    + (rows || '<tr><td colspan="5"><div class="empty">还没有密钥。</div></td></tr>')
+    + '</tbody></table></div>';
+}
+
+/* ---------------- 上游表单 ---------------- */
+
+function providerForm(p, mode) {
+  const pv = p || {};
+  const editing = mode === 'edit';
+  const keyHint = editing
+    ? (pv.hasKey ? '留空 = 保持原值' : '留空 = 不设密钥')
+    : (mode === 'copy' ? '复制不带密钥，请重填' : 'sk-... 或 ${ENV_NAME}');
+  return '<div class="row">'
+    + F('id', 'ID', pv.id, { placeholder: 'relay-a', mono: true })
+    + '<label class="fit"><span>方言</span><select name="type">'
+    + '<option value="openai"' + (pv.type === 'anthropic' ? '' : ' selected') + '>openai（中转站/OpenAI 兼容）</option>'
+    + '<option value="anthropic"' + (pv.type === 'anthropic' ? ' selected' : '') + '>anthropic（Claude 官方）</option>'
+    + '</select></label></div>'
+    + F('baseUrl', 'Base URL', pv.baseUrl, { placeholder: 'https://relay.example.com/v1', mono: true, hint: '写不写 /v1 都行' })
+    + F('apiKey', '上游密钥', '', { mono: true, placeholder: keyHint })
+    + (editing && pv.hasKey
+        ? '<div class="chk"><input type="checkbox" name="clearKey" id="ck"><label for="ck" style="color:inherit">清除上游密钥</label></div>'
+        : '')
+    + '<div class="row"><label><span>模型 <span class="hint">逗号分隔，可留空</span></span>'
+    + '<input name="models" class="mono" value="' + esc((pv.models || []).join(',')) + '"></label>'
+    + '<button type="button" class="btn fit" data-probefill>探测并填入</button></div>'
+    + '<details><summary>进阶</summary><div class="body">'
+    + '<div class="grid2">'
+    + '<label><span>鉴权头</span><select name="authStyle">'
+      + ['', 'bearer', 'x-api-key', 'none'].map((v) => '<option value="' + v + '"'
+        + ((pv.authStyle ?? '') === v ? ' selected' : '') + '>' + (v === '' ? '自动（按方言）' : v) + '</option>').join('')
+    + '</select></label>'
+    + F('rpm', 'RPM 上限', pv.rpm ?? '', { type: 'number', placeholder: '留空 = 不限' })
+    + F('concurrency', '并发上限', pv.concurrency ?? '', { type: 'number', placeholder: '留空 = 默认 ' + (S ? S.defaults.concurrency : 8) })
+    + F('timeoutMs', '超时 ms', pv.timeoutMs ?? '', { type: 'number', placeholder: '留空 = 默认' })
+    + '</div>'
+    + F('headers', '额外请求头（JSON）', pv.headers ? JSON.stringify(pv.headers) : '', { placeholder: '{"X-Channel":"vip"}' })
+    + '<div class="chk"><input type="checkbox" name="enabled" id="en"' + (pv.enabled === false ? '' : ' checked')
+      + '><label for="en" style="color:inherit">启用</label></div>'
+    + F('note', '备注', pv.note ?? '')
+    + '</div></details>';
+}
+
+/** 从表单读出一个 ProviderInput。 */
+function readProvider(form, keepKey) {
+  const o = { id: val(form, 'id'), type: val(form, 'type'), baseUrl: val(form, 'baseUrl') };
+  const k = val(form, 'apiKey');
+  // 三态：填了新值就用新值；勾了「清除」就清空；否则编辑态保持原值、新建态为空。
+  o.apiKey = k !== '' ? k : (chk(form, 'clearKey') ? '' : (keepKey ? '__keep__' : ''));
+  const models = val(form, 'models');
+  if (models) o.models = models.split(',').map((s) => s.trim()).filter(Boolean);
+  const style = val(form, 'authStyle');
+  if (style) o.authStyle = style;
+  // 数字三项三态：填值 = 覆盖；留空 = 显式 null = 恢复默认（后端把 null 当清空）；
+  // 缺省字段则保持原值 —— 后端 readProviderInput 就是这么分工的。
+  for (const f of ['rpm', 'concurrency', 'timeoutMs']) {
+    const raw = val(form, f);
+    o[f] = raw === '' ? null : Number(raw);
+  }
+  const hd = val(form, 'headers');
+  if (hd) { try { o.headers = JSON.parse(hd); } catch { throw new Error('额外请求头不是合法 JSON'); } }
+  o.enabled = chk(form, 'enabled');
+  const note = val(form, 'note');
+  if (note) o.note = note;
+  return o;
+}
+
+function openProvider(p, mode) {
+  const editing = mode === 'edit';
+  const titles = { create: '添加上游', edit: '编辑上游 ' + (p && p.id), copy: '复制上游 ' + (p && p.id) };
+  const form = modal(titles[mode] || titles.create, providerForm(p, mode), editing ? '保存' : '添加');
+
+  form.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('[data-probefill]');
+    if (!btn) return;
+    ev.preventDefault();
+    btn.disabled = true;
+    const old = btn.textContent;
+    btn.textContent = '探测中…';
+    try {
+      const body = readProvider(form, false);
+      if (!body.baseUrl) throw new Error('先填 Base URL');
+      const r = await api('POST', '/api/probe', { provider: body });
+      const res = r.results[0];
+      if (!res.ok) throw new Error(res.error || '探测失败');
+      form.elements.models.value = (res.models || []).join(',');
+      const m = res.models || [];
+      toast(m.length ? '探测成功，已填入 ' + m.length + ' 个模型（' + res.ms + 'ms）' : '探测成功，但该站没返回模型列表', m.length ? 'ok' : 'warn');
+    } catch (e) { fail(e); } finally { btn.disabled = false; btn.textContent = old; }
+  });
+
+  onSubmit = async (f) => {
+    const body = readProvider(f, editing);
+    if (!body.id) throw new Error('ID 不能为空');
+    if (!editing && hasProvider(S.providers, body.id)) throw new Error("上游 id '" + body.id + "' 已存在");
+    if (!body.baseUrl) throw new Error('Base URL 不能为空');
+    const r = editing
+      ? await api('PATCH', '/api/providers/' + encodeURIComponent(p.id), body)
+      : await api('POST', '/api/providers', body);
+    (r.warnings || []).forEach((w) => toast(w, 'warn', 4200));
+    toast(editing ? '已保存' : '已添加上游 ' + body.id);
+    closeModal();
+    await refresh();
+  };
+}
+
+/* ---------------- 路由表单 ---------------- */
+
+function candidateRow(providers, t) {
+  return '<div class="row" data-cand>'
+    + '<label class="fit" style="min-width:130px"><span>上游</span><select class="c-prov">' + collectProviders(providers) + '</select></label>'
+    + '<label><span>模型名</span><input class="c-model mono" value="' + esc(t ? t.model : '') + '"></label>'
+    + '<label class="fit" style="width:74px"><span>权重</span><input class="c-weight" type="number" min="0" step="1" value="' + (t ? t.weight ?? 1 : 1) + '"></label>'
+    + '<label class="chk fit" style="padding-bottom:7px"><input type="checkbox" class="c-fb"' + (t && t.fallbackOnly ? ' checked' : '') + '><span>兜底</span></label>'
+    + '<button type="button" class="btn fit" data-delcand>✕</button>'
+    + '</div>';
+}
+
+function openRoute(r, providers) {
+  if (providers.length === 0) { toast('先添加至少一个上游', 'warn'); return; }
+  const targets = r ? r.targets : [{ provider: providers[0].id, model: '', weight: 1, fallbackOnly: false }];
+  const form = modal(r ? '编辑路由 ' + r.alias : '新增路由',
+    '<div class="row">'
+    + F('alias', '别名 <span class="hint">客户端填这个</span>', r ? r.alias : '', { placeholder: 'sonnet', mono: true })
+    + '<label class="fit" style="width:190px"><span>策略</span><select name="strategy">'
+      + '<option value="balance"' + (!r || r.strategy !== 'priority' ? ' selected' : '') + '>加权分摊</option>'
+      + '<option value="priority"' + (r && r.strategy === 'priority' ? ' selected' : '') + '>按顺序</option>'
+    + '</select></label></div>'
+    + '<div id="cands" style="display:grid;gap:8px"></div>'
+    + '<div><button type="button" class="btn" data-addcand>+ 候选</button></div>',
+    r ? '保存' : '创建');
+
+  const cands = $('#cands', form);
+  cands.innerHTML = targets.map((t) => candidateRow(providers, t)).join('');
+  const syncModels = (row) => {
+    const p = providers.find((x) => x.id === $('.c-prov', row).value);
+    const inp = $('.c-model', row);
+    inp.placeholder = p && p.models.length ? p.models[0] : '模型名';
+    if (p && p.models.length) inp.setAttribute('list', 'dl-' + p.id);
+  };
+  const dl = document.createElement('datalist');
+  providers.forEach((p) => {
+    if (!p.models.length) return;
+    dl.innerHTML += '<datalist id="dl-' + esc(p.id) + '">'
+      + p.models.map((m) => '<option value="' + esc(m) + '">').join('') + '</datalist>';
+  });
+  form.appendChild(dl);
+  $$('[data-cand]', form).forEach(syncModels);
+  cands.addEventListener('change', (ev) => {
+    if (ev.target.classList.contains('c-prov')) syncModels(ev.target.closest('[data-cand]'));
+  });
+  form.addEventListener('click', (ev) => {
+    if (ev.target.closest('[data-addcand]')) {
+      ev.preventDefault();
+      const row = document.createElement('div');
+      row.innerHTML = candidateRow(providers, { provider: providers[0].id, model: '', weight: 1, fallbackOnly: false });
+      const el = row.firstElementChild;
+      cands.appendChild(el);
+      syncModels(el);
+    }
+    if (ev.target.closest('[data-delcand]')) {
+      ev.preventDefault();
+      if ($$('[data-cand]', form).length <= 1) { toast('至少保留一个候选', 'warn'); return; }
+      ev.target.closest('[data-cand]').remove();
+    }
+  });
+
+  onSubmit = async (f) => {
+    const alias = val(f, 'alias');
+    if (!alias) throw new Error('别名不能为空');
+    const list = $$('[data-cand]', f).map((row) => {
+      const o = { provider: $('.c-prov', row).value, model: $('.c-model', row).value.trim() };
+      const w = Number($('.c-weight', row).value);
+      if (Number.isFinite(w) && w !== 1) o.weight = w;
+      if ($('.c-fb', row).checked) o.fallbackOnly = true;
+      return o;
+    });
+    if (list.some((t) => !t.model)) throw new Error('每个候选都要填模型名');
+    await api('PUT', '/api/routes', { alias, strategy: val(f, 'strategy'), targets: list });
+    toast('已保存路由 ' + alias);
+    closeModal();
+    await refresh();
+  };
+}
+
+/* ---------------- 设置 ---------------- */
+
+function openSettings() {
+  const d = S.defaults;
+  const form = modal('设置',
+    '<div class="row">'
+    + '<label><span>监听地址</span><select name="host">'
+      + [['0.0.0.0', '0.0.0.0 · 局域网可达'], ['127.0.0.1', '127.0.0.1 · 仅本机']]
+        .map(([v, l]) => '<option value="' + v + '"' + (S.host === v ? ' selected' : '') + '>' + l + '</option>').join('')
+      + '<option value="__custom"' + (!['0.0.0.0', '127.0.0.1'].includes(S.host) ? ' selected' : '') + '>其它（手动输入）</option>'
+    + '</select></label>'
+    + F('hostCustom', '自定义地址', !['0.0.0.0', '127.0.0.1'].includes(S.host) ? S.host : '', { mono: true, placeholder: '192.168.1.10' })
+    + F('port', '端口', S.port, { type: 'number', hint: '改动需重启' })
+    + '</div>'
+    + '<div class="row">'
+    + '<label><span>鉴权</span><select name="auth">'
+      + '<option value="key"' + (S.auth === 'key' ? ' selected' : '') + '>key（校验网关密钥）</option>'
+      + '<option value="none"' + (S.auth === 'none' ? ' selected' : '') + '>none（不校验）</option>'
+    + '</select></label>'
+    + '</div>'
+    + '<details open><summary>默认值</summary><div class="body"><div class="grid2">'
+    + F('timeoutMs', '请求超时 ms', d.timeoutMs, { type: 'number' })
+    + F('concurrency', '每上游并发', d.concurrency, { type: 'number', hint: '需重启' })
+    + F('breakerThreshold', '熔断阈值', d.breakerThreshold, { type: 'number', hint: '需重启' })
+    + F('breakerCooldownMs', '熔断冷却 ms', d.breakerCooldownMs, { type: 'number', hint: '需重启' })
+    + '</div></div></details>',
+    '保存');
+
+  onSubmit = async (f) => {
+    const hv = val(f, 'host');
+    const host = hv === '__custom' ? val(f, 'hostCustom') : hv;
+    if (!host) throw new Error('监听地址不能为空');
+    const body = {
+      host,
+      port: num(f, 'port'),
+      auth: val(f, 'auth'),
+      defaults: {
+        timeoutMs: num(f, 'timeoutMs'),
+        concurrency: num(f, 'concurrency'),
+        breakerThreshold: num(f, 'breakerThreshold'),
+        breakerCooldownMs: num(f, 'breakerCooldownMs'),
+      },
+    };
+    Object.keys(body).forEach((k) => body[k] === undefined && delete body[k]);
+    const r = await api('PATCH', '/api/settings', body);
+    toast('设置已保存');
+    (r.restartRequired || []).forEach((x) => toast(x + ' 需要重启服务才生效', 'warn', 6000));
+    (r.warnings || []).forEach((w) => toast(w, 'warn', 5000));
+    closeModal();
+    await refresh();
+  };
+}
+
+/* ---------------- 动作分发 ---------------- */
+
+document.addEventListener('click', async (ev) => {
+  const tab = ev.target.closest('[data-tab]');
+  if (tab) { TAB = tab.dataset.tab; location.hash = TAB; render(); return; }
+  const el = ev.target.closest('[data-act]');
+  if (!el) return;
+  const act = el.dataset.act;
+  const find = (id) => S.providers.find((p) => p.id === id);
+  try {
+    if (act === 'add') return openProvider(null, 'create');
+    if (act === 'edit') return openProvider(find(el.dataset.id), 'edit');
+    if (act === 'copy') {
+      const p = find(el.dataset.id);
+      let newId = p.id + '-2';
+      while (hasProvider(S.providers, newId)) newId += '2';
+      openProvider({ ...p, id: newId }, 'copy');
+      return;
+    }
+    if (act === 'toggle') {
+      const p = find(el.dataset.id);
+      const r = await api('PATCH', '/api/providers/' + encodeURIComponent(p.id), { enabled: !p.enabled });
+      (r.warnings || []).forEach((w) => toast(w, 'warn'));
+      toast(p.id + (p.enabled ? ' 已停用' : ' 已启用'));
+      return refresh();
+    }
+    if (act === 'del') {
+      const p = find(el.dataset.id);
+      if (!confirm('删除上游 ' + p.id + '？引用它的路由会相应收缩。')) return;
+      const r = await api('DELETE', '/api/providers/' + encodeURIComponent(p.id));
+      (r.warnings || []).forEach((w) => toast(w, 'warn', 5000));
+      toast('已删除 ' + p.id);
+      return refresh();
+    }
+    if (act === 'probeAll') {
+      el.disabled = true; el.textContent = '探测中…';
+      try {
+        const r = await api('POST', '/api/probe', {});
+        PROBE = {};
+        r.results.forEach((x) => { PROBE[x.id] = x; });
+        const ok = r.results.filter((x) => x.ok).length;
+        toast('探活完成：' + ok + '/' + r.results.length + ' 个可达', ok === r.results.length ? 'ok' : 'warn');
+      } finally { el.disabled = false; el.textContent = '全部探活'; }
+      return render();
+    }
+    if (act === 'radd') return openRoute(null, S.providers.filter((p) => p.enabled));
+    if (act === 'redit') return openRoute(S.routes.find((r) => r.alias === el.dataset.alias), S.providers.filter((p) => p.enabled));
+    if (act === 'rdel') {
+      const a = el.dataset.alias;
+      if (!confirm('删除路由 ' + a + '？')) return;
+      await api('DELETE', '/api/routes/' + encodeURIComponent(a));
+      toast('已删除 ' + a);
+      return refresh();
+    }
+    if (act === 'kadd') {
+      const form = modal('新建密钥',
+        '<div class="row">' + F('name', '名字', '', { placeholder: 'phone', mono: true })
+        + F('allow', '允许模型 <span class="hint">留空全部，支持 *</span>', '', { placeholder: 'sonnet,gpt-*', mono: true })
+        + '</div>', '创建');
+      onSubmit = async (f) => {
+        const name = val(f, 'name');
+        if (!name) throw new Error('名字不能为空');
+        const allow = val(f, 'allow');
+        const r = await api('POST', '/api/keys', allow ? { name, allow: allow.split(',').map((s) => s.trim()).filter(Boolean) } : { name });
+        (r.warnings || []).forEach((w) => toast(w, 'warn', 5000));
+        modal('密钥 ' + name + ' 已创建',
+          '<div class="keybox">' + esc(r.key) + '</div>'
+          + '<div class="hint">只完整显示这一次。之后面板与 CLI 都只显示脱敏串。</div>',
+          null);
+        $('.modal .foot').innerHTML = '<button type="button" class="btn primary" data-copy>复制</button>'
+          + '<button type="button" class="btn" data-cancel>完成</button>';
+        await refresh();
+      };
+    }
+    if (act === 'kdel') {
+      const n = el.dataset.name;
+      if (!confirm('删除密钥 ' + n + '？用它连接的客户端会立刻失效。')) return;
+      const r = await api('DELETE', '/api/keys/' + encodeURIComponent(n));
+      (r.warnings || []).forEach((w) => toast(w, 'warn', 6000));
+      toast('已删除 ' + n);
+      return refresh();
+    }
+  } catch (e) { fail(e); }
+});
+
+/* ---------------- 启动 ---------------- */
+
+$('#login-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const v = $('#login-key').value.trim();
+  if (!v) return;
+  localStorage.setItem(KEYS, v);
+  try { await refresh(); } catch (e) { localStorage.removeItem(KEYS); fail(e); }
+});
+$('#btn-refresh').addEventListener('click', () => refresh().catch(fail));
+$('#btn-settings').addEventListener('click', () => openSettings());
+$('#btn-logout').addEventListener('click', () => {
+  localStorage.removeItem(KEYS);
+  askLogin(false);
+  toast('已退出');
+});
+
+function askLogin(wrong) {
+  $('#app').hidden = true;
+  $('#login').hidden = false;
+  $('#login-key').value = '';
+  if (wrong) $('#login-key').placeholder = '密钥无效，请重新输入';
+  clearInterval(POLL);
+  setTimeout(() => $('#login-key').focus(), 40);
+}
+
+async function refresh() {
+  S = await api('GET', '/api/state');
+  $('#login').hidden = true;
+  $('#app').hidden = false;
+  render();
+  if (!POLL) POLL = setInterval(async () => {
+    if (document.hidden || document.querySelector('.backdrop')) return;
+    try { S = await api('GET', '/api/state'); render(); } catch { /* 轮询失败静默 */ }
+  }, 5000);
+}
+
+TAB = (location.hash || '').replace('#', '') || 'provider';
+if (!TABS.some(([k]) => k === TAB)) TAB = 'provider';
+if (localStorage.getItem(KEYS)) refresh().catch(() => {}); else askLogin(false);
+</script>
+</body>
+</html>

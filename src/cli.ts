@@ -21,7 +21,6 @@ import {
   formatTarget,
   generateGatewayKey,
   isLoopbackHost,
-  joinUrl,
   loadConfig,
   logDir,
   maskKey,
@@ -34,8 +33,9 @@ import {
   upsertProvider,
   validateConfig,
 } from './config.ts';
-import { upstreamHeaders } from './adapters/shared.ts';
 import { availableModels } from './router.ts';
+import { probeAll } from './probe.ts';
+import { readRequestLogs, type RequestLog } from './log.ts';
 
 const VERSION = '0.1.0';
 
@@ -182,6 +182,8 @@ function printHelp(): void {
   out();
   out(bold('启动与观测'));
   out(`  juhe serve [--host 0.0.0.0] [--port ${DEFAULT_CONFIG.port}]`);
+  out(dim('    一条命令起服务。启动后浏览器打开同端口根路径就是 Web 面板，'));
+  out(dim('    上游 / 路由 / 密钥 / 设置都能在面板里点，命令行同样能改，两者改的是同一份配置。'));
   out(dim(`    默认监听 ${DEFAULT_CONFIG.host}:${DEFAULT_CONFIG.port}（局域网/手机直接连）`));
   out(dim('    也可用环境变量 JUHE_HOST / JUHE_PORT，优先级 命令行 > 环境变量 > 配置文件'));
   out('  juhe doctor                              全池探活 + 延迟排名');
@@ -191,7 +193,7 @@ function printHelp(): void {
   out();
   out(bold('网关密钥（局域网共用时必开）'));
   out('  juhe key new <名字> [--allow 别名1,别名2|*]');
-  out('  juhe key ls | rm <名字>');
+  out('  juhe key ls [--reveal] | rm <名字>');
   out();
   out(bold('其它'));
   out('  juhe check                               校验配置');
@@ -546,7 +548,7 @@ function cmdKey(args: string[]): number {
     case undefined:
     case 'ls':
     case 'list':
-      return keyList();
+      return keyList(rest);
     case 'new':
     case 'add':
       return keyNew(rest);
@@ -560,24 +562,32 @@ function cmdKey(args: string[]): number {
   }
 }
 
-function keyList(): number {
+function keyList(args: string[]): number {
+  const { values } = parseArgs({
+    args,
+    options: { reveal: { type: 'boolean' } },
+    allowPositionals: true,
+  });
   const cfg = requireConfig();
   if (cfg.keys.length === 0) {
     out(dim('还没有网关密钥。'));
     if (cfg.auth === 'key') out(yellow('  当前 auth=key，但没有可用密钥 —— 服务会拒绝所有请求。'));
     return 0;
   }
+  const reveal = values.reveal === true;
   table(
     ['名字', '密钥', '允许模型', '状态'],
     cfg.keys.map((k) => [
       bold(k.name),
-      dim(maskKey(k.key)),
+      // 默认脱敏；Web 面板登录要粘贴完整密钥，所以留了 --reveal
+      reveal ? k.key : dim(maskKey(k.key)),
       k.allow && k.allow.length > 0 ? k.allow.join(', ') : dim('全部'),
       k.disabled ? red('停用') : green('启用'),
     ]),
   );
   out();
   out(dim(`auth 模式: ${cfg.auth}`));
+  if (!reveal) out(dim('要看到完整密钥（比如登 Web 面板用）：juhe key ls --reveal'));
   return 0;
 }
 
@@ -680,6 +690,9 @@ async function cmdServe(args: string[]): Promise<number> {
     } else {
       out(`  ${bold('端点')}  ${cyan(server.url)}${isLoopbackHost(host) ? dim('（仅本机）') : ''}`);
     }
+    const panelLocal = `http://127.0.0.1:${server.port}/`;
+    const panelLan = lanIps.length > 0 ? `http://${lanIps[0]}:${server.port}/` : undefined;
+    out(`  ${bold('面板')}  ${cyan(panelLocal)}${panelLan ? dim(`  或  ${panelLan}`) : ''}`);
     out(`  ${bold('监听')}  ${host}:${server.port}`);
     out(`  ${bold('上游')}  ${cfg.providers.filter((p) => p.enabled !== false).length} 个启用`);
     out(`  ${bold('路由')}  ${cfg.routes.map((r) => r.alias).join(', ') || dim('(无)')}`);
@@ -730,62 +743,6 @@ function lanAddresses(): string[] {
  * doctor
  * ------------------------------------------------------------------ */
 
-interface Probe {
-  id: string;
-  ok: boolean;
-  status?: number;
-  ms: number;
-  models?: string[];
-  error?: string;
-}
-
-async function probeProvider(p: ProviderConfig): Promise<Probe> {
-  const t0 = Date.now();
-  const url = joinUrl(p.baseUrl, '/v1/models');
-  const headers = upstreamHeaders(
-    { ...p, baseUrl: normalizeBaseUrl(p.baseUrl) },
-    new Headers(),
-    { json: false, stream: false },
-  );
-  try {
-    const res = await fetch(url, {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(p.timeoutMs ?? 15_000),
-    });
-    const ms = Date.now() - t0;
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      return {
-        id: p.id,
-        ok: false,
-        status: res.status,
-        ms,
-        error: `HTTP ${res.status} ${text.trim().slice(0, 120)}`,
-      };
-    }
-    const ct = res.headers.get('content-type') ?? '';
-    if (/text\/html/i.test(ct)) {
-      return { id: p.id, ok: false, status: res.status, ms, error: '返回 HTML（可能是网关错误页）' };
-    }
-    const json = (await res.json().catch(() => undefined)) as
-      | { data?: Array<{ id?: string }> }
-      | undefined;
-    const models = (json?.data ?? [])
-      .map((m) => m?.id)
-      .filter((x): x is string => typeof x === 'string');
-    return { id: p.id, ok: true, status: res.status, ms, models };
-  } catch (e) {
-    const cause = (e as { cause?: { code?: string } }).cause;
-    return {
-      id: p.id,
-      ok: false,
-      ms: Date.now() - t0,
-      error: cause?.code ?? (e as Error).message,
-    };
-  }
-}
-
 async function cmdDoctor(args: string[]): Promise<number> {
   const cfg = requireConfig();
   const only = args.filter((a) => !a.startsWith('-'));
@@ -798,8 +755,7 @@ async function cmdDoctor(args: string[]): Promise<number> {
   }
 
   out(dim(`探测 ${targets.length} 个上游的 /v1/models …`));
-  const probes = await Promise.all(targets.map(probeProvider));
-  probes.sort((a, b) => (a.ok === b.ok ? a.ms - b.ms : a.ok ? -1 : 1));
+  const probes = await probeAll(cfg.providers, only);
 
   const rows = probes.map((p) => [
     bold(p.id),
@@ -811,8 +767,6 @@ async function cmdDoctor(args: string[]): Promise<number> {
   table(['ID', '状态', '延迟', '模型', '错误'], rows);
 
   const reachable = new Set(probes.filter((p) => p.ok).map((p) => p.id));
-  const declared = probes.flatMap((p) => p.models ?? []);
-  void declared;
 
   out();
   for (const r of cfg.routes) {
@@ -850,41 +804,6 @@ function cmdModels(args: string[]): number {
  * stats
  * ------------------------------------------------------------------ */
 
-interface LogLine {
-  ts: number;
-  alias: string;
-  provider: string;
-  model: string;
-  status: number;
-  ms: number;
-  stream: boolean;
-  usage?: { inputTokens?: number; outputTokens?: number };
-  failures?: unknown[];
-  error?: string;
-}
-
-function readLogs(days: number): LogLine[] {
-  if (!existsSync(logDir())) return [];
-  const files = readdirSync(logDir())
-    .filter((f) => f.startsWith('juhe-') && f.endsWith('.jsonl'))
-    .sort()
-    .slice(-Math.max(1, days));
-  const lines: LogLine[] = [];
-  for (const f of files) {
-    const full = join(logDir(), f);
-    if (!statSync(full).isFile()) continue;
-    for (const line of readFileSync(full, 'utf8').split('\n')) {
-      if (!line.trim()) continue;
-      try {
-        lines.push(JSON.parse(line) as LogLine);
-      } catch {
-        /* 半行忽略 */
-      }
-    }
-  }
-  return lines;
-}
-
 function cmdStats(args: string[]): number {
   const { values } = parseArgs({
     args,
@@ -892,7 +811,7 @@ function cmdStats(args: string[]): number {
     allowPositionals: true,
   });
   const days = values.days ? Number(values.days) : 7;
-  const lines = readLogs(days);
+  const lines = readRequestLogs(days);
   if (lines.length === 0) {
     out(dim(`最近 ${days} 天没有请求记录（${logDir()}）。`));
     return 0;
@@ -1017,9 +936,9 @@ function cmdLogs(args: string[]): number {
 }
 
 function printLogLine(raw: string): void {
-  let l: LogLine;
+  let l: RequestLog;
   try {
-    l = JSON.parse(raw) as LogLine;
+    l = JSON.parse(raw) as RequestLog;
   } catch {
     return;
   }

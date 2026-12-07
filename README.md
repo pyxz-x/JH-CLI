@@ -13,6 +13,7 @@
 - **零构建**：Node ≥22.18 原生擦除 TypeScript 类型，`node bin/juhe.mjs` 直接跑。
 - **双协议同端口**：`/v1/messages` 与 `/v1/chat/completions` 路径不冲突，一个进程全包。
 - **开箱即局域网可达**：默认监听 `0.0.0.0:28080`，手机 / 平板 / 另一台电脑直接连。
+- **命令行与网页是同一份配置**：面板只读写 `config.json`，改完即热重载生效 —— 不存在两套真相。
 
 ---
 
@@ -97,6 +98,36 @@ JUHE_HOST=127.0.0.1 JUHE_PORT=12345 node bin/juhe.mjs serve
 
 ---
 
+## Web 面板
+
+```bash
+node bin/juhe.mjs serve
+# 浏览器打开 http://127.0.0.1:28080/   （手机 / 别的电脑换成服务打印的局域网地址）
+```
+
+一条命令起服务，面板就挂在同一个端口的根路径上。上游、别名路由、网关密钥、监听设置都能在页面上点；
+命令行照样能改，**两边改的是同一个 `config.json`**，谁改都立刻生效。
+
+面板本身不需要构建：`src/web/ui.html` 是一个纯 vanilla JS + 内联 CSS 的单文件，零外部资源，
+断网也能开。它把自己当成一个普通客户端 —— 所有数据都走 `/api/*`，与网关共用同一套鉴权。
+
+设计上刻意保持精简：
+
+- 三个页签（上游 / 路由 / 密钥），设置是一个弹窗；顶栏直接把请求量、成功率、故障转移数、token 用量排成一行，
+  不再单独占一个「概览」页去重复上游表格。
+- 上游每行可以直接启停、编辑、复制、删除，不用进编辑器。
+- 新建上游时填完 Base URL 点「探测并填入」，一次性把该站支持的模型列表拉下来 —— 省掉「先存、探、再改」那一圈。
+- 上游密钥**永不回传**：页面上看到的是脱敏串（`${ENV}` 占位符除外，那本来就不是秘密）。
+  所以「复制」上游不会带上密钥，会明确提示重填；编辑时留空表示保持原值，要清除有单独的勾选框。
+
+面板外壳（HTML）故意不鉴权 —— 浏览器拿到密钥之前也必须能打开页面，否则登录框都没地方弹。
+它里面没有任何数据，只有一段等待密钥的壳；所有 `/api/*` 数据接口都走与网关相同的鉴权。
+
+> 安全提醒：面板的管理 API 与网关同权限，所以 `auth='none'` 时同网段任何人都能改你的配置。
+> 默认监听 `0.0.0.0` 就是为了共用，也因此 `juhe init` 会自动发一把网关密钥并把 `auth` 设为 `key`。
+
+---
+
 ## 三条决定架构的原则
 
 整个实现围绕这三条，它们也是判断「改动是否正确」的标准。
@@ -164,6 +195,7 @@ juhe key new <名字> [--allow '别名1,gpt-*']   # 支持 * 通配
 juhe key ls | rm <名字>
 
 juhe serve [--host 0.0.0.0] [--port 28080] [--quiet]   # 两者也可用 JUHE_HOST / JUHE_PORT
+                                                       # 起服务后根路径就是 Web 面板
 juhe doctor [id...]        # 全池 /v1/models 探活 + 延迟排名 + 路由可用性
 juhe models                # 客户端可见的模型名
 juhe stats [--days 7]      # 按上游 / 按别名的请求量、成功率、token
@@ -181,6 +213,8 @@ juhe config path|show
 | `POST /v1/messages/count_tokens` | 转发；若候选全是 OpenAI 方言则本地估算 |
 | `POST /v1/chat/completions` `/v1/completions` `/v1/embeddings` `/v1/responses` | OpenAI 方言 |
 | `GET /v1/models` | 按入口方言返回别名与已声明模型 |
+| `GET /` `/ui` `/panel` | Web 管理面板（外壳不鉴权，数据接口走 `/api/*` 鉴权） |
+| `GET/POST/PATCH/DELETE /api/*` | 面板用的管理 API，与网关同一套鉴权 |
 | `GET /health` `/stats` | 无需鉴权 |
 | `OPTIONS *` | CORS 预检 |
 
@@ -285,12 +319,16 @@ src/
   limit.ts                    信号量 / 令牌桶 / 熔断器
   meter.ts                    usage 与错误的旁路提取
   log.ts                      jsonl 日志与统计
+  probe.ts                    上游探活（CLI doctor 与面板共用）
+  web.ts                      Web 管理 API /api/* + 面板外壳
+  web/ui.html                 单文件面板（纯 vanilla JS，零外部资源）
 test/
   config.test.ts              配置层
   convert.test.ts             协议转换
   mock-upstream.mjs           假上游（双协议 + 故障注入）
   mock-upstream.test.ts       假上游自测
   e2e.test.ts                 端到端：双协议双向 + 故障转移 + 熔断 + 鉴权
+  admin.test.ts               Web 管理 API：CRUD / 密钥脱敏 / 校验不脏盘 / 改完立刻生效
 ```
 
 Adapter 的选择依据是**入口路径**（它负责产出入口方言的输出），
@@ -304,6 +342,9 @@ Adapter 的选择依据是**入口路径**（它负责产出入口方言的输�
 ```bash
 node --test test/*.test.ts
 ```
+
+`test/admin.test.ts` 覆盖面板后端，其中有一条回归用例专门盯住「方言只认路径、不认请求头」——
+用 `x-api-key` 认证的 OpenAI 客户端曾经被误判成 Anthropic 入口。
 
 不需要网络：`test/mock-upstream.mjs` 会起一个双协议假上游，并支持按模型名注入故障 ——
 `mock-boom`（500）、`mock-rate`（429 + Retry-After）、`mock-badkey`（401）、
