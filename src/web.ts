@@ -819,3 +819,37 @@ export function uiAvailable(): boolean {
     return false;
   }
 }
+
+/* ------------------------------------------------------------------ *
+ * 静态资源（图标）
+ * ------------------------------------------------------------------ */
+
+/**
+ * 白名单映射，而不是拼路径 —— 这样根本不存在目录穿越的可能。
+ * 图标故意不鉴权：浏览器取 favicon 不会带我们的自定义头。
+ */
+const ASSETS: Record<string, { file: string; type: string }> = {
+  '/favicon.ico': { file: 'favicon.png', type: 'image/png' },
+  '/favicon.png': { file: 'favicon.png', type: 'image/png' },
+  '/icon.png': { file: 'icon.png', type: 'image/png' },
+  '/apple-touch-icon.png': { file: 'icon.png', type: 'image/png' },
+  '/apple-touch-icon-precomposed.png': { file: 'icon.png', type: 'image/png' },
+};
+
+export function staticAsset(path: string): Response | undefined {
+  const spec = ASSETS[path];
+  if (!spec) return undefined;
+  try {
+    const buf = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'web', spec.file));
+    return new Response(buf, {
+      status: 200,
+      headers: {
+        'content-type': spec.type,
+        'cache-control': 'public, max-age=86400',
+        'access-control-allow-origin': '*',
+      },
+    });
+  } catch {
+    return new Response('', { status: 404 });
+  }
+}

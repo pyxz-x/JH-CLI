@@ -124,7 +124,10 @@ test('面板外壳内不得有任何外部资源引用（离线可用）', () =>
 
   // 真实的「会去外部取东西」的写法，逐类拦掉
   assert.ok(!/<script[^>]*\ssrc=/i.test(html), '不得引用外部脚本');
-  assert.ok(!/<link[^>]*\shref=/i.test(html), '不得引用外部样式');
+  assert.ok(
+    !/<link[^>]*\shref=["']?(https?:)?\/\//i.test(html),
+    '不得引用外部样式（同源相对路径的图标链接是允许的）',
+  );
   assert.ok(!/<img[^>]*\ssrc=/i.test(html), '不得引用外部图片');
   assert.ok(!/@import\s+(url\(|['"])?\s*https?:/i.test(html), '不得用 @import 引入外部样式');
 
@@ -138,6 +141,51 @@ test('面板外壳内不得有任何外部资源引用（离线可用）', () =>
   // 页面必须能自己开起来
   assert.match(html, /<!doctype html>/i);
   assert.ok(html.length > 15_000, `面板太小：${html.length} 字节`);
+});
+
+test('图标由网关自己提供，且是没有被文本解码弄坏的真 PNG', async () => {
+  const h = await bringUp();
+  try {
+    const paths = ['/favicon.ico', '/favicon.png', '/icon.png', '/apple-touch-icon.png'];
+    for (const p of paths) {
+      const res = await fetch(`${h.base}${p}`);
+      assert.equal(res.status, 200, `${p} 应当可访问`);
+      assert.equal(res.headers.get('content-type'), 'image/png', p);
+      const buf = Buffer.from(await res.arrayBuffer());
+      assert.ok(buf.length > 100, `${p} 太小：${buf.length}`);
+      // PNG magic —— 如果走了 response.text() 这条路，这里必然已经被 UTF-8 解码破坏
+      assert.deepEqual(
+        [...buf.subarray(0, 8)],
+        [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+        `${p} 不是合法 PNG，字节很可能被当成文本处理了`,
+      );
+    }
+
+    // 白名单之外不是「返回 404」而是「根本不走静态资源分支」：
+    // 未鉴权会被 401 挡下，带密钥则落到 adapter 查找 → 404。两条路都不会吐文件。
+    for (const p of ['/config.json', '/secret.ts', '/web/ui.html', '/assets/icon.png']) {
+      const anon = (await fetch(`${h.base}${p}`)).status;
+      assert.ok([401, 404].includes(anon), `${p} 匿名访问得到 ${anon}，不该能读到文件`);
+      assert.equal((await h.call('GET', p)).status, 404, `${p} 带密钥也不该能读到文件`);
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('面板引用的就是网关提供的图标（链接真实可达）', async () => {
+  const h = await bringUp();
+  try {
+    const html = await (await fetch(`${h.base}/`)).text();
+    const hrefs = [...html.matchAll(/<link[^>]+href="([^"]+)"/g)].map((m) => m[1]);
+    assert.ok(hrefs.length >= 2, `面板应引用图标：${JSON.stringify(hrefs)}`);
+    for (const href of hrefs) {
+      assert.ok(href.startsWith('/'), `只允许同源相对路径，收到 ${href}`);
+      assert.equal((await fetch(`${h.base}${href}`)).status, 200, `${href} 取不到`);
+    }
+  } finally {
+    await h.close();
+  }
 });
 
 /* ------------------------------------------------------------------ *

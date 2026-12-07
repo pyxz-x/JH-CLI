@@ -9,6 +9,7 @@ import { createWriteStream, existsSync, readFileSync, readdirSync, statSync, typ
 import { join } from 'node:path';
 import { ensureHome, logDir } from './config.ts';
 import type { AttemptRecord, Usage } from './types.ts';
+import { redactCommon, type Redactor } from './redact.ts';
 
 export interface RequestLog {
   ts: number;
@@ -204,13 +205,34 @@ export class JsonlLog {
   }
 }
 
-/** 组装日志 + 统计。 */
-export function createLog(dir?: string): {
+/**
+ * 日志条目脱敏。
+ *
+ * 这里是**唯一的收口**：只要在写入前抹一次，落盘日志、内存统计里的 lastError、
+ * 由它衍生的 /stats 与面板 /api/state 就全都被覆盖 —— 不必在四个消费端各打一次补丁。
+ */
+function sanitize(e: RequestLog, redact: Redactor): RequestLog {
+  const out: RequestLog = { ...e };
+  if (out.error) out.error = redact(out.error);
+  if (out.failures && out.failures.length > 0) {
+    out.failures = out.failures.map((f) =>
+      f.error ? { ...f, error: redact(f.error) } : f,
+    );
+  }
+  return out;
+}
+
+export interface Logger {
   request: (e: RequestLog) => void;
+  /** 换成按当前配置构造的脱敏器（含精确层）。热重载后应重新设置。 */
+  setRedactor: (r: Redactor) => void;
   stats: Stats;
   snapshot: () => StatsSnapshot;
   close: () => void;
-} {
+}
+
+/** 组装日志 + 统计。 */
+export function createLog(dir?: string): Logger {
   try {
     ensureHome();
   } catch {
@@ -218,14 +240,20 @@ export function createLog(dir?: string): {
   }
   const stats = new Stats();
   const jsonl = new JsonlLog(dir);
+  // 默认就用形状层兜底：即使调用方忘了 setRedactor，也不会把 sk-... 原样落盘。
+  let redact: Redactor = redactCommon;
   return {
-    request: (e: RequestLog) => {
+    request: (raw: RequestLog) => {
+      const e = sanitize(raw, redact);
       try {
         stats.record(e);
       } catch {
         /* ignore */
       }
       jsonl.write(e);
+    },
+    setRedactor: (r: Redactor) => {
+      redact = r;
     },
     stats,
     snapshot: () => stats.snapshot(),

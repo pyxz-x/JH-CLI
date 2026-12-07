@@ -10,6 +10,7 @@
 import type { ProviderConfig } from './types.ts';
 import { joinUrl, normalizeBaseUrl } from './config.ts';
 import { upstreamHeaders } from './adapters/shared.ts';
+import { redactCommon, type Redactor } from './redact.ts';
 
 export interface ProbeResult {
   id: string;
@@ -23,7 +24,7 @@ export interface ProbeResult {
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 
-export async function probeProvider(p: ProviderConfig): Promise<ProbeResult> {
+export async function probeProvider(p: ProviderConfig, redact: Redactor = redactCommon): Promise<ProbeResult> {
   const t0 = Date.now();
   const url = joinUrl(p.baseUrl, '/v1/models');
   const headers = upstreamHeaders(
@@ -47,7 +48,7 @@ export async function probeProvider(p: ProviderConfig): Promise<ProbeResult> {
         ok: false,
         status: res.status,
         ms,
-        error: `HTTP ${res.status} ${text.trim().slice(0, 160)}`.trim(),
+        error: redact(`HTTP ${res.status} ${text.trim().slice(0, 160)}`.trim()),
       };
     }
 
@@ -82,11 +83,12 @@ export async function probeProvider(p: ProviderConfig): Promise<ProbeResult> {
 export async function probeAll(
   providers: ProviderConfig[],
   only?: string[],
+  redact: Redactor = redactCommon,
 ): Promise<ProbeResult[]> {
   const targets = providers.filter(
     (p) => p.enabled !== false && (only === undefined || only.length === 0 || only.includes(p.id)),
   );
-  const results = await Promise.all(targets.map(probeProvider));
+  const results = await Promise.all(targets.map((p) => probeProvider(p, redact)));
   results.sort((a, b) => (a.ok === b.ok ? a.ms - b.ms : a.ok ? -1 : 1));
   return results;
 }

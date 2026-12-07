@@ -1,19 +1,16 @@
-# 聚盒 juhe · JH-CLI
+# 聚盒
 
-> 仓库：<https://github.com/pyxz-x/JH-CLI>
+<img src="assets/icon.png" alt="" width="76" height="76" align="right">
 
-**聚盒** —— 把你手里那堆上游（中转站、官方 API、自建服务）聚进一个盒子。
-读作 jú hé，就是「聚合」。
-多上游 LLM API 网关：**一个端口，同时说 OpenAI 与 Anthropic 两种方言。**
+多上游 LLM API 网关。把中转站与官方 API 汇成一个池子：统一模型别名、跨站分摊配额、
+自动故障转移；对外只暴露一个端口，同时提供 OpenAI 与 Anthropic 两套 API。
 
-把手里的中转站和官方 API 全部填进一个池子，给它们起统一别名，开一个端口共用 ——
-配额自动分摊、站点挂了自动换、改配置不用重启。
+命令 `juhe` · 配置 `~/.juhe/config.json` · 仓库 <https://github.com/pyxz-x/JH-CLI>
 
-- **零依赖**：只用 Node 内置模块。不用 `npm install`，不用 build，不用数据库。
-- **零构建**：Node ≥22.18 原生擦除 TypeScript 类型，`node bin/juhe.mjs` 直接跑。
-- **双协议同端口**：`/v1/messages` 与 `/v1/chat/completions` 路径不冲突，一个进程全包。
-- **开箱即局域网可达**：默认监听 `0.0.0.0:28080`，手机 / 平板 / 另一台电脑直接连。
-- **命令行与网页是同一份配置**：面板只读写 `config.json`，改完即热重载生效 —— 不存在两套真相。
+- **零依赖、零构建** —— Node ≥22.18 直接执行 TypeScript，`dependencies` 为空，无 npm install、无 build、无数据库
+- **一个端口，两种方言** —— `/v1/messages` 与 `/v1/chat/completions` 路径不冲突，一个进程全包
+- **默认监听 `0.0.0.0:28080`** —— 局域网与手机可直连，出厂即带鉴权
+- **命令行与 Web 面板共用同一份配置** —— 改动热重载生效，不需要重启
 
 ---
 
@@ -47,18 +44,16 @@ node bin/juhe.mjs doctor
 node bin/juhe.mjs serve
 ```
 
-`serve` 的输出长这样，直接拄走用：
+`serve` 会打印本机与局域网两种地址，直接复制：
 
 ```
   端点
     本机     http://127.0.0.1:28080
     局域网   http://10.0.0.4:28080
-  监听  0.0.0.0:28080
-  鉴权  key
 
   Claude Code（手机 / 另一台电脑）:
     export ANTHROPIC_BASE_URL=http://10.0.0.4:28080
-    export ANTHROPIC_AUTH_TOKEN=juhe_xxx
+    export ANTHROPIC_AUTH_TOKEN=juhe_H...h1Jm
 ```
 
 接到客户端：
@@ -86,10 +81,8 @@ node bin/juhe.mjs serve --host 127.0.0.1
 
 ### 关于端口 28080
 
-“8080 前面加个 2”，五位好记。刻意选在 Linux 临时端口段（`32768-60999`）之下 ——
-落在那一段的服务端口理论上会与系统随机分配的外连源端口撞车，重启时偶发 `EADDRINUSE`。
-
-优先级：**命令行 > 环境变量 > 配置文件**
+“8080 前面加个 2”。刻意选在 Linux 临时端口段（`32768-60999`）之下，避免与系统随机分配的
+外连源端口撞车导致偶发 `EADDRINUSE`。优先级：**命令行 > 环境变量 > 配置文件**。
 
 ```bash
 node bin/juhe.mjs serve --host 0.0.0.0 --port 3000
@@ -101,30 +94,24 @@ JUHE_HOST=127.0.0.1 JUHE_PORT=12345 node bin/juhe.mjs serve
 ## Web 面板
 
 ```bash
-node bin/juhe.mjs serve
-# 浏览器打开 http://127.0.0.1:28080/   （手机 / 别的电脑换成服务打印的局域网地址）
+juhe serve
+# 面板：http://127.0.0.1:28080/     （手机 / 别的电脑用服务打印的局域网地址）
 ```
 
-一条命令起服务，面板就挂在同一个端口的根路径上。上游、别名路由、网关密钥、监听设置都能在页面上点；
-命令行照样能改，**两边改的是同一个 `config.json`**，谁改都立刻生效。
+一条命令起服务，面板挂在同一端口的根路径。上游、别名路由、网关密钥、监听设置都能在页面上改；
+命令行走的是同一份 `config.json`，谁改都立即生效 —— 没有两套真相。
 
-面板本身不需要构建：`src/web/ui.html` 是一个纯 vanilla JS + 内联 CSS 的单文件，零外部资源，
-断网也能开。它把自己当成一个普通客户端 —— 所有数据都走 `/api/*`，与网关共用同一套鉴权。
+- 三个页签（上游 / 路由 / 密钥）+ 设置弹窗；请求量、成功率、故障转移数、token 用量在顶栏一行
+- 上游可逐行启停 / 编辑 / 复制 / 删除，不用进编辑器
+- 新建上游填完 Base URL 点「探测并填入」，直接拉取该站支持的模型列表
+- 上游密钥永不回传：只显示脱敏串（`${ENV}` 占位符原样显示，它本来就不是秘密）。
+  「复制」因此不带密钥并提示重填；编辑时留空 = 保持原值，清除有单独勾选框
 
-设计上刻意保持精简：
+面板是单文件（`src/web/ui.html`），纯 vanilla JS + 内联 CSS，零外部资源，断网可用。
+外壳 HTML 不鉴权（浏览器要先打开页面才能输入密钥），数据接口 `/api/*` 与网关共用同一套鉴权。
 
-- 三个页签（上游 / 路由 / 密钥），设置是一个弹窗；顶栏直接把请求量、成功率、故障转移数、token 用量排成一行，
-  不再单独占一个「概览」页去重复上游表格。
-- 上游每行可以直接启停、编辑、复制、删除，不用进编辑器。
-- 新建上游时填完 Base URL 点「探测并填入」，一次性把该站支持的模型列表拉下来 —— 省掉「先存、探、再改」那一圈。
-- 上游密钥**永不回传**：页面上看到的是脱敏串（`${ENV}` 占位符除外，那本来就不是秘密）。
-  所以「复制」上游不会带上密钥，会明确提示重填；编辑时留空表示保持原值，要清除有单独的勾选框。
-
-面板外壳（HTML）故意不鉴权 —— 浏览器拿到密钥之前也必须能打开页面，否则登录框都没地方弹。
-它里面没有任何数据，只有一段等待密钥的壳；所有 `/api/*` 数据接口都走与网关相同的鉴权。
-
-> 安全提醒：面板的管理 API 与网关同权限，所以 `auth='none'` 时同网段任何人都能改你的配置。
-> 默认监听 `0.0.0.0` 就是为了共用，也因此 `juhe init` 会自动发一把网关密钥并把 `auth` 设为 `key`。
+> `auth='none'` 时管理 API 对同网段完全开放。默认监听 `0.0.0.0`，因此 `juhe init`
+> 会自动签发一把网关密钥并把 `auth` 设为 `key`。
 
 ---
 
@@ -215,11 +202,36 @@ juhe config path|show
 | `GET /v1/models` | 按入口方言返回别名与已声明模型 |
 | `GET /` `/ui` `/panel` | Web 管理面板（外壳不鉴权，数据接口走 `/api/*` 鉴权） |
 | `GET/POST/PATCH/DELETE /api/*` | 面板用的管理 API，与网关同一套鉴权 |
-| `GET /health` `/stats` | 无需鉴权 |
+| `GET /health` | 无需鉴权，只返回计数（供监控用） |
+| `GET /stats` | 需要鉴权 —— 会带出按上游聚合的用量与 `lastError` |
 | `OPTIONS *` | CORS 预检 |
 
 流式响应空闲超过 15s 会自动发 SSE 注释行保活（`:` 开头，所有解析器都会忽略），
 空闲超过 180s 判定上游已死并收尾。
+
+---
+
+## 密钥安全
+
+上游 401/400 的响应体经常把收到的密钥原样回显（`Incorrect API key provided: sk-…`），
+而这段文本会被转发给客户端、写进日志、进到统计里。所以**所有可能离开进程的文本都要先脱敏**，
+收口在日志写入点这一处：
+
+- 回给客户端的错误体（含原样透传的 4xx）
+- 落盘的 `jsonl` 日志与内存统计里的 `lastError`
+- `/stats` 与面板 `/api/state`
+- `juhe doctor` 的输出
+
+脱敏分两层：**精确层**把我们知道的密钥（上游 `apiKey`、网关 key、凭据类请求头）按字面替换，
+**形状层**兜住 `sk-…`、`Bearer …` 这类我们不认识的密钥。刻意不按「长随机串」模糊匹配 ——
+那会误伤模型名与请求 id，把日志变得没用。
+
+其余措施：
+
+- 上游密钥**永不回传**：面板只给脱敏串，`${ENV}` 占位符原样给（它本来就不是秘密）
+- 配置里写 `${ENV_NAME}` 占位符，落盘时保留占位符 → 配置文件可以安全入库
+- `config.json` 权限 `600`；`.gitignore` 已屏蔽 `.juhe/`、`/config.json`、`.env*`、`*.pem`、`*.jsonl`
+- `/health` 不鉴权但只返回计数；`/stats` 与 `/api/*` 同权限
 
 ---
 
@@ -320,8 +332,10 @@ src/
   meter.ts                    usage 与错误的旁路提取
   log.ts                      jsonl 日志与统计
   probe.ts                    上游探活（CLI doctor 与面板共用）
-  web.ts                      Web 管理 API /api/* + 面板外壳
+  redact.ts                   密钥脱敏（所有出口的收口）
+  web.ts                      Web 管理 API /api/* + 面板外壳 + 图标
   web/ui.html                 单文件面板（纯 vanilla JS，零外部资源）
+  web/favicon.png             图标（32px / 192px，由网关自己提供）
 test/
   config.test.ts              配置层
   convert.test.ts             协议转换
@@ -329,6 +343,9 @@ test/
   mock-upstream.test.ts       假上游自测
   e2e.test.ts                 端到端：双协议双向 + 故障转移 + 熔断 + 鉴权
   admin.test.ts               Web 管理 API：CRUD / 密钥脱敏 / 校验不脏盘 / 改完立刻生效
+  redact.test.ts              密钥泄露防线：上游回显密钥时的四个出口逐一堵死
+assets/icon.png               项目图标（512px）
+assets/social-preview.png     仓库 Social preview（1280x640）
 ```
 
 Adapter 的选择依据是**入口路径**（它负责产出入口方言的输出），
@@ -345,6 +362,8 @@ node --test test/*.test.ts
 
 `test/admin.test.ts` 覆盖面板后端，其中有一条回归用例专门盯住「方言只认路径、不认请求头」——
 用 `x-api-key` 认证的 OpenAI 客户端曾经被误判成 Anthropic 入口。
+
+`test/redact.test.ts` 用 mock 上游主动回显密钥，逐一验证四个出口都堵住了。
 
 不需要网络：`test/mock-upstream.mjs` 会起一个双协议假上游，并支持按模型名注入故障 ——
 `mock-boom`（500）、`mock-rate`（429 + Retry-After）、`mock-badkey`（401）、

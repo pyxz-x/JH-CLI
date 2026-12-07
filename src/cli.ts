@@ -17,6 +17,7 @@ import {
   configPath,
   configWarnings,
   ensureHome,
+  expandEnv,
   findProvider,
   formatTarget,
   generateGatewayKey,
@@ -35,6 +36,7 @@ import {
 } from './config.ts';
 import { availableModels } from './router.ts';
 import { probeAll } from './probe.ts';
+import { buildRedactor, collectSecrets } from './redact.ts';
 import { readRequestLogs, type RequestLog } from './log.ts';
 
 const VERSION = '0.1.0';
@@ -755,7 +757,9 @@ async function cmdDoctor(args: string[]): Promise<number> {
   }
 
   out(dim(`探测 ${targets.length} 个上游的 /v1/models …`));
-  const probes = await probeAll(cfg.providers, only);
+  // doctor 会把上游错误体打出来，而错误体可能回显密钥 —— 先脱敏再打印。
+  const redact = buildRedactor(collectSecrets(cfg.keys, cfg.providers, expandEnv));
+  const probes = await probeAll(cfg.providers, only, redact);
 
   const rows = probes.map((p) => [
     bold(p.id),

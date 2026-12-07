@@ -23,13 +23,21 @@ import { dirname } from 'node:path';
 import type { AddressInfo } from 'node:net';
 
 import type { Candidate, Config, GatewayKey, WireProtocol } from './types.ts';
-import { configPath, configWarnings, loadConfig, saveConfig, validateConfig } from './config.ts';
+import {
+  configPath,
+  configWarnings,
+  expandEnv,
+  loadConfig,
+  saveConfig,
+  validateConfig,
+} from './config.ts';
+import { buildRedactor, collectSecrets, type Redactor } from './redact.ts';
 import { LimiterRegistry } from './limit.ts';
 import { createLog, readRequestLogs, type RequestLog, type StatsSnapshot } from './log.ts';
 import { StreamMeter, errorMessageFromJson, usageFromJson } from './meter.ts';
 import { AbortedError, availableModels, classifyUpstreamFailure, dispatch, resolveCandidates, type AttemptResult } from './router.ts';
 import { adapterForPath } from './adapters/index.ts';
-import { handleAdmin, uiPage, type AdminApi, type AdminSnapshot } from './web.ts';
+import { handleAdmin, staticAsset, uiPage, type AdminApi, type AdminSnapshot } from './web.ts';
 import { probeAll } from './probe.ts';
 import {
   errorResponse,
@@ -169,6 +177,15 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   let appliedFingerprint = JSON.stringify(cfg);
 
   /**
+   * 按当前配置构造脱敏器：把自家所有密钥（上游 apiKey / 网关 key / 凭据类请求头）
+   * 作为字面量一并交出去，保证「我们知道的密钥」一定被盖住。
+   */
+  const makeRedactor = (c: Config): Redactor =>
+    buildRedactor(collectSecrets(c.keys, c.providers, expandEnv));
+  let redact: Redactor = makeRedactor(cfg);
+  log.setRedactor(redact);
+
+  /**
    * 校验 + 落盘 + 立即生效。
    *
    * Web 面板与热重载共走这一条路径 —— 所以「网页改的」与「手改文件」
@@ -184,6 +201,8 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     }
     cfg = next;
     appliedFingerprint = JSON.stringify(next);
+    redact = makeRedactor(next);
+    log.setRedactor(redact);
     return { ok: true, errors: [], warnings: configWarnings(next) };
   }
 
@@ -198,7 +217,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       limiters: limiters.snapshot(),
       bind: { host: boundAddress.address, port: boundAddress.port },
     }),
-    probe: (only) => probeAll(cfg.providers, only),
+    probe: (only) => probeAll(cfg.providers, only, redact),
     logs: (n) => readRequestLogs(7).slice(-n),
   };
 
@@ -216,7 +235,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       return;
     }
 
-    // ---- 无需鉴权的探活与统计 ----
+    // ---- 无需鉴权：只暴露计数，不含任何上游文本 ----
     if (path === '/health' || path === '/healthz') {
       sendJson(res, 200, {
         ok: true,
@@ -229,18 +248,19 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       });
       return;
     }
-    if (path === '/stats') {
-      sendJson(res, 200, { ...log.snapshot(), limiters: limiters.snapshot() });
-      return;
-    }
-
-    // ---- Web 面板外壳（故意不鉴权，浏览器才能弹出登录框） ----
-    if (
-      (path === '/' || path === '/ui' || path === '/panel') &&
-      (req.method === 'GET' || req.method === 'HEAD')
-    ) {
-      await sendResponse(res, uiPage(), { protocol: 'openai' });
-      return;
+    // ---- Web 面板外壳与图标（故意不鉴权） ----
+    // 浏览器取 favicon 不会带我们的自定义鉴权头，所以图标必须对外开放；
+    // 它只是个图片，没有信息量。
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      if (path === '/' || path === '/ui' || path === '/panel') {
+        await sendResponse(res, uiPage(), { protocol: 'openai' });
+        return;
+      }
+      const asset = staticAsset(path);
+      if (asset) {
+        await sendResponse(res, asset, { protocol: 'openai' });
+        return;
+      }
     }
 
     // ---- 鉴权 ----
@@ -248,6 +268,13 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     if (key === undefined) {
       const r = errorResponse(401, '网关密钥无效或缺失（x-api-key / Authorization: Bearer）', protocol);
       await sendResponse(res, r, { protocol });
+      return;
+    }
+
+    // /stats 与 /api/* 同权限：它带出按上游聚合的用量与 lastError，
+    // 而 lastError 是上游文本，不能对未鉴权的人开放。
+    if (path === '/stats') {
+      sendJson(res, 200, { ...log.snapshot(), limiters: limiters.snapshot() });
       return;
     }
 
@@ -413,7 +440,18 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         candidates,
         signal: clientAbort.signal,
         attempt: (cand, signal) =>
-          attemptUpstream({ cfg, adapter, req, path, protocol, body, stream: wantsStream, cand, signal }),
+          attemptUpstream({
+            cfg,
+            redact,
+            adapter,
+            req,
+            path,
+            protocol,
+            body,
+            stream: wantsStream,
+            cand,
+            signal,
+          }),
       });
 
       entry.attempts = outcome.failures.length + (outcome.response ? 1 : 0);
@@ -427,7 +465,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         entry.ms = Date.now() - startedAt;
         await sendResponse(
           res,
-          errorResponse(502, `所有上游均不可用：${outcome.error ?? 'unknown'}`, protocol),
+          errorResponse(502, redact(`所有上游均不可用：${outcome.error ?? 'unknown'}`), protocol),
           { protocol },
         );
         return;
@@ -453,7 +491,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       entry.status = 500;
       entry.error = (e as Error).message;
       if (!res.headersSent) {
-        await sendResponse(res, errorResponse(500, (e as Error).message, protocol), { protocol });
+        await sendResponse(res, errorResponse(500, redact((e as Error).message), protocol), { protocol });
       } else {
         res.end();
       }
@@ -519,6 +557,8 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
             }
             cfg = next;
             appliedFingerprint = fingerprint;
+            redact = makeRedactor(next);
+            log.setRedactor(redact);
             say(
               `聚盒 已重载配置（${next.providers.length} 个上游 / ${next.routes.length} 条路由）`,
             );
@@ -557,6 +597,8 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
 
 interface AttemptArgs {
   cfg: Config;
+  /** 脱敏器：上游错误文本可能回显密钥，一切要往外走的字符串都得先过它。 */
+  redact: Redactor;
   adapter: NonNullable<ReturnType<typeof adapterForPath>>;
   req: IncomingMessage;
   path: string;
@@ -568,7 +610,7 @@ interface AttemptArgs {
 }
 
 async function attemptUpstream(a: AttemptArgs): Promise<AttemptResult> {
-  const { cand, adapter, protocol, stream } = a;
+  const { cand, adapter, protocol, stream, redact } = a;
   const provider = cand.provider;
   const timeoutMs = provider.timeoutMs ?? a.cfg.defaults.timeoutMs;
 
@@ -628,10 +670,19 @@ async function attemptUpstream(a: AttemptArgs): Promise<AttemptResult> {
     const ct = upstream.headers.get('content-type') ?? '';
     const message = extractUpstreamMessage(upstream.status, text, ct);
     if (verdict.kind === 'retry') {
-      return { kind: 'retry', status: upstream.status, error: `${verdict.reason}: ${message}` };
+      return { kind: 'retry', status: upstream.status, error: redact(`${verdict.reason}: ${message}`) };
     }
-    // 调用方自己的问题：按入口方言回传，不切换
-    const echoed = new Response(text, {
+    // 调用方自己的问题：按入口方言回传，不切换。
+    // 这里必须脱敏 —— 上游 401/403 的响应体经常把收到的密钥原样回显，
+    // 原样转发等于把密钥写进用户的 IDE 日志与 issue。
+    const safe = redact(text);
+    let body = safe;
+    if (safe !== text && safeJson(safe) === undefined) {
+      // 脱敏把 JSON 结构弄坏了（理论上只可能在密钥含引号时发生）：
+      // 退化成只含 message 的合法错误体，宁可少点信息也不给出坏 JSON。
+      body = JSON.stringify({ error: { message: redact(message), type: 'api_error' } });
+    }
+    const echoed = new Response(body, {
       status: upstream.status,
       headers: { 'content-type': ct || 'application/json' },
     });
@@ -662,13 +713,13 @@ async function attemptUpstream(a: AttemptArgs): Promise<AttemptResult> {
     const parsed = safeJson(text);
     const errMsg = errorMessageFromJson(parsed);
     if (errMsg) {
-      return { kind: 'retry', status: 200, error: `HTTP 200 但体内是错误：${errMsg}` };
+      return { kind: 'retry', status: 200, error: redact(`HTTP 200 但体内是错误：${errMsg}`) };
     }
     if (parsed === undefined) {
       return {
         kind: 'retry',
         status: 200,
-        error: `HTTP 200 但内容无法解析（${ct || 'unknown'}）`,
+        error: redact(`HTTP 200 但内容无法解析（${ct || 'unknown'}）`),
       };
     }
     const rebuilt = new Response(text, {
@@ -691,7 +742,7 @@ async function attemptUpstream(a: AttemptArgs): Promise<AttemptResult> {
         kind: 'retry',
         error: attemptCtl.signal.aborted
           ? `timeout after ${timeoutMs}ms (body)`
-          : `body read failed: ${(e as Error).message}`,
+          : redact(`body read failed: ${(e as Error).message}`),
       };
     }
     clearTimer();
@@ -702,7 +753,7 @@ async function attemptUpstream(a: AttemptArgs): Promise<AttemptResult> {
       return {
         kind: 'retry',
         status: 200,
-        error: `HTTP 200 但内容无法解析（${ct || 'unknown'}）：${text.trim().slice(0, 160)}`,
+        error: redact(`HTTP 200 但内容无法解析（${ct || 'unknown'}）：${text.trim().slice(0, 160)}`),
       };
     }
     const rebuilt = new Response(text, {
@@ -754,6 +805,15 @@ async function sendResponse(
   const headers = forwardHeaders(response);
   const ct = headers['content-type'] ?? '';
   const isSse = /text\/event-stream/i.test(ct);
+
+  // 二进制（favicon 等）必须原样走字节，绝不能用 text() —— 那会按 UTF-8 解码把图弄坏。
+  if (/^(image|font|audio|video)\//i.test(ct) || /application\/octet-stream/i.test(ct)) {
+    const buf = Buffer.from(await response.arrayBuffer());
+    headers['content-length'] = String(buf.length);
+    res.writeHead(response.status, headers);
+    res.end(buf);
+    return;
+  }
 
   if (!isSse) {
     // 非流式：整体读出，顺便计量

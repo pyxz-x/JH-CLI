@@ -58,10 +58,14 @@ const MODELS = [
   'mock-html',
   'mock-badjson',
   'mock-badstream',
+  'mock-echokey',
+  'mock-badrequest',
 ];
 
 /** 故障标记按「更具体的先匹配」排列。 */
 const FAULTS = [
+  'echokey',
+  'badrequest',
   'badstream',
   'badjson',
   'badkey',
@@ -72,11 +76,24 @@ const FAULTS = [
   'html',
 ];
 
+/** 从一段文本里解析出故障标记。 */
+function faultIn(text) {
+  if (typeof text !== 'string') return undefined;
+  for (const f of FAULTS) if (text.includes(f)) return f;
+  return undefined;
+}
+
 /** 从模型名解析出故障标记。 */
 function faultOf(model) {
-  if (typeof model !== 'string') return undefined;
-  for (const f of FAULTS) if (model.includes(f)) return f;
-  return undefined;
+  return faultIn(model);
+}
+
+/**
+ * 故障标记也可以写在请求路径里 —— 这样连 GET /v1/models 这类
+ * 「不带模型名」的探测请求也能被注入故障。
+ */
+function faultOfPath(url) {
+  return faultIn(url || '');
 }
 
 /* ------------------------------------------------------------------ *
@@ -540,7 +557,21 @@ async function handle(req, res, requests) {
     at: Date.now(),
   });
 
+  // 故障标记优先从模型名取；没有模型名（GET /v1/models 探活、或标记写在
+  // baseUrl 路径里）就退回看 URL。放在端点分发之前，所有端点都能吃到。
+  const probeModel =
+    (() => {
+      const b = parseBody(raw);
+      return b && typeof b === 'object' && typeof b.model === 'string' ? b.model : '';
+    })();
+  const fault = faultOf(probeModel) ?? faultOfPath(req.url);
+
   if (method === 'GET' && path === '/v1/models') {
+    if (fault === 'echokey' || fault === 'badkey') {
+      const got = req.headers['authorization'] || req.headers['x-api-key'] || '(none)';
+      sendError(res, 401, `Incorrect API key provided: ${got}. You can find your key at ...`);
+      return;
+    }
     sendJson(res, 200, {
       object: 'list',
       data: MODELS.map((id) => ({ id, object: 'model' })),
@@ -558,9 +589,7 @@ async function handle(req, res, requests) {
     body && typeof body === 'object' && typeof body.model === 'string'
       ? body.model
       : '';
-  const stream =
-    body && typeof body === 'object' && body.stream === true;
-  const fault = faultOf(model);
+  const stream = body && typeof body === 'object' && body.stream === true;
 
   if (fault === 'badkey') {
     sendError(res, 401, 'mock invalid api key');
@@ -568,6 +597,23 @@ async function handle(req, res, requests) {
   }
   if (fault === 'rate') {
     sendError(res, 429, 'mock rate limited', { 'retry-after': '1' });
+    return;
+  }
+  if (fault === 'badrequest') {
+    // 400 = 调用方自己的问题，网关应当**原样回传**（不换站）——
+    // 于是这条回显密钥的错误体会被转发给客户端，正是最需要脱敏的路径。
+    const got = req.headers['authorization'] || req.headers['x-api-key'] || '(none)';
+    sendError(res, 400, `Bad request. Your credential ${got} was rejected by the upstream.`);
+    return;
+  }
+  if (fault === 'echokey') {
+    // 真实世界里大量中转站/官方网关会这么干：把收到的密钥原样写进错误信息。
+    // 用来验证网关不会把它转发给客户端、也不会写进日志。
+    const got =
+      req.headers['authorization'] ||
+      req.headers['x-api-key'] ||
+      '(none)';
+    sendError(res, 401, `Incorrect API key provided: ${got}. You can find your key at ...`);
     return;
   }
   if (fault === 'boom') {
