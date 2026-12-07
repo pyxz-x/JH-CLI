@@ -660,11 +660,6 @@ async function cmdServe(args: string[]): Promise<number> {
   }
   for (const w of configWarnings(cfg)) err(yellow(`⚠ ${w}`));
 
-  if (cfg.providers.length === 0) {
-    err(red('没有任何上游。先 juhe provider add。'));
-    return 1;
-  }
-
   // 优先级：命令行 > 环境变量 > 配置文件
   const host = values.host ?? process.env.JUHE_HOST ?? cfg.host;
   const port = values.port
@@ -674,7 +669,31 @@ async function cmdServe(args: string[]): Promise<number> {
       : cfg.port;
 
   const { startServer } = await import('./server.ts');
-  const server = await startServer({ cfg, host, port });
+  let server;
+  try {
+    server = await startServer({ cfg, host, port });
+  } catch (e) {
+    const code = (e as { code?: string }).code;
+    if (code === 'EADDRINUSE') {
+      err(red(`${host}:${port} 已被占用。`));
+      // 先看看是不是另一个聚盒 —— 这种情况最常见，而且不用换端口
+      const existing = await probeExisting(port);
+      if (existing) {
+        err(yellow(`  看起来已经有一个聚盒在跑了（版本 ${existing.version}）—— 直接打开面板即可：`));
+        err(`    http://127.0.0.1:${port}/`);
+        err(dim('  确认是残留进程就先停掉，或换端口：juhe serve --port 28081'));
+      } else {
+        err(dim('  换一个端口：juhe serve --port 28081'));
+      }
+      return 1;
+    }
+    if (code === 'EACCES') {
+      err(red(`没有权限绑定 ${host}:${port}（小于 1024 的端口需要特权）。`));
+      err(dim('  换一个大于 1024 的端口。'));
+      return 1;
+    }
+    throw e;
+  }
 
   const lan = !isLoopbackHost(host);
   const lanIps = lan ? lanAddresses() : [];
@@ -696,7 +715,11 @@ async function cmdServe(args: string[]): Promise<number> {
     const panelLan = lanIps.length > 0 ? `http://${lanIps[0]}:${server.port}/` : undefined;
     out(`  ${bold('面板')}  ${cyan(panelLocal)}${panelLan ? dim(`  或  ${panelLan}`) : ''}`);
     out(`  ${bold('监听')}  ${host}:${server.port}`);
-    out(`  ${bold('上游')}  ${cfg.providers.filter((p) => p.enabled !== false).length} 个启用`);
+    const upstreams = cfg.providers.filter((p) => p.enabled !== false).length;
+    out(
+      `  ${bold('上游')}  ${upstreams} 个启用` +
+        (upstreams === 0 ? red('   ← 还没有上游') : ''),
+    );
     out(`  ${bold('路由')}  ${cfg.routes.map((r) => r.alias).join(', ') || dim('(无)')}`);
     out(`  ${bold('鉴权')}  ${cfg.auth === 'key' ? green('key') : yellow('none')}`);
 
@@ -714,6 +737,21 @@ async function cmdServe(args: string[]): Promise<number> {
     out(dim('  OpenAI 客户端:'));
     out(`    OPENAI_BASE_URL=${server.url}/v1`);
     out();
+    if (upstreams === 0 || cfg.routes.length === 0) {
+      out();
+      if (upstreams === 0) {
+        out(`  ${yellow('还没有上游。')}上面那个地址打开就是面板，在「上游」页签里加即可；命令行也行：`);
+        out(`    ${dim('juhe provider add relay-a --type openai --base https://你的中转站/v1 --key \'${RELAY_A_KEY}\'')}`);
+      }
+      if (cfg.routes.length === 0) {
+        out(`  ${dim('还没有别名路由。不加也能用 —— 客户端直接把模型名写成 providerId:model 即可。')}`);
+        out(`    ${dim('juhe route set sonnet relay-a:claude-sonnet-4,!official:claude-sonnet-4-5')}`);
+      }
+      if (cfg.auth === 'key') {
+        out(dim(`  ${dim('网关密钥忘了？')} juhe key ls --reveal`));
+      }
+    }
+    out();
     out(dim('  改 config.json 会自动热重载（concurrency / rpm 除外）'));
     out(dim('  Ctrl-C 退出'));
     out();
@@ -728,6 +766,23 @@ async function cmdServe(args: string[]): Promise<number> {
     process.once('SIGTERM', stop);
   });
   return 0;
+}
+
+/** 探一下该端口上是不是已经有一个聚盒在跑。 */
+async function probeExisting(port: number): Promise<{ version?: string } | undefined> {
+  for (const host of ['127.0.0.1', 'localhost']) {
+    try {
+      const res = await fetch(`http://${host}:${port}/health`, {
+        signal: AbortSignal.timeout(1500),
+      });
+      if (!res.ok) continue;
+      const json = (await res.json()) as { name?: string; version?: string };
+      if (json && json.name === 'juhe') return { version: json.version };
+    } catch {
+      /* 不是我们的服务，或压根连不上 */
+    }
+  }
+  return undefined;
 }
 
 /** 本机所有可被外部访问的 IPv4 地址。 */
