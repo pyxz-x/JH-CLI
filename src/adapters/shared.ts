@@ -36,30 +36,42 @@ export function upstreamHeaders(
   inbound: Headers,
   opts: { json: boolean; stream: boolean },
 ): Record<string, string> {
-  const h: Record<string, string> = {};
-  for (const [k, v] of Object.entries(provider.headers ?? {})) h[k] = v;
+  // 一律用小写 key 收口：否则 "User-Agent" 与 "user-agent" 会同时躺在同一个对象里，
+  // 到底哪个生效取决于序列化顺序 —— 这种 bug 没法排查。
+  const h = new Map<string, string>();
 
-  if (opts.json) h['content-type'] = 'application/json';
-  h.accept = opts.stream ? 'text/event-stream' : 'application/json';
-  // 让上游别做压缩，旁路扫描与转发都更可预测。
-  h['accept-encoding'] = 'identity';
+  // ---- ① 网关推导出的默认值 ----
+  if (opts.json) h.set('content-type', 'application/json');
+  h.set('accept', opts.stream ? 'text/event-stream' : 'application/json');
+  // 让上游别做压缩，旁路扫描与转发都更可预测
+  h.set('accept-encoding', 'identity');
 
-  // 部分中转站会校验 UA，优先透传客户端原始的。
-  const ua = inbound.get('user-agent');
-  h['user-agent'] = ua && ua.length > 0 ? ua : `juhe/${VERSION}`;
+  // 尽量透传客户端的 UA：不少中转站按客户端指纹放行
+  const inboundUa = inbound.get('user-agent');
+  h.set('user-agent', inboundUa && inboundUa.length > 0 ? inboundUa : `juhe/${VERSION}`);
 
   const style = provider.authStyle ?? (provider.type === 'anthropic' ? 'x-api-key' : 'bearer');
   if (provider.apiKey) {
-    if (style === 'bearer') h.authorization = `Bearer ${provider.apiKey}`;
-    else if (style === 'x-api-key') h['x-api-key'] = provider.apiKey;
+    if (style === 'bearer') h.set('authorization', `Bearer ${provider.apiKey}`);
+    else if (style === 'x-api-key') h.set('x-api-key', provider.apiKey);
   }
 
   if (provider.type === 'anthropic') {
-    h['anthropic-version'] = provider.anthropicVersion ?? '2023-06-01';
+    h.set('anthropic-version', provider.anthropicVersion ?? '2023-06-01');
     const beta = inbound.get('anthropic-beta');
-    if (beta) h['anthropic-beta'] = beta;
+    if (beta) h.set('anthropic-beta', beta);
   }
-  return h;
+
+  // ---- ② 配置里显式写的一律最后覆盖 ----
+  // 显式配置必须赢过推导出的默认值。曾经的顺序反了（headers 先铺、UA 后盖），
+  // 结果是「在面板里设了 User-Agent 却不生效」—— 对一个按 UA 放行的站来说，
+  // 表现为一个毫无线索的 404。
+  if (provider.userAgent) h.set('user-agent', provider.userAgent);
+  for (const [k, v] of Object.entries(provider.headers ?? {})) {
+    h.set(k.toLowerCase(), v);
+  }
+
+  return Object.fromEntries(h);
 }
 
 /** 安全 JSON 解析。 */

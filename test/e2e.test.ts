@@ -37,6 +37,26 @@ async function bringUp(overrides = {}) {
       { id: 'anth', type: 'anthropic', baseUrl: base, apiKey: 'sk-mock-anth' },
       // 只说 Responses API 的上游（有些站已经停用了 /v1/chat/completions）
       { id: 'resp', type: 'responses', baseUrl: base, apiKey: 'sk-mock-resp' },
+      // 按客户端指纹放行的站：不设 UA 时会被拒
+      { id: 'uagate', type: 'openai', baseUrl: `${base}/v1`, apiKey: 'sk-mock-ua' },
+      // 同一个站，显式指定了它认的 UA
+      { id: 'uagate-fixed', type: 'openai', baseUrl: `${base}/v1`, apiKey: 'sk-mock-ua', userAgent: 'claude-cli/1.0.0' },
+      // 站级是 chat，但 mock-resp 这个模型只认 responses
+      {
+        id: 'mix',
+        type: 'openai',
+        baseUrl: `${base}/v1`,
+        apiKey: 'sk-mix',
+        modelEndpoints: { 'mock-resp': 'responses' },
+      },
+      // 站级是 responses，但 mock-echo 这个模型走 chat（'*' 只是给其余模型兜底）
+      {
+        id: 'mix2',
+        type: 'responses',
+        baseUrl: base,
+        apiKey: 'sk-mix2',
+        modelEndpoints: { 'mock-echo': 'chat', '*': 'responses' },
+      },
       {
         id: 'dead',
         type: 'openai',
@@ -106,6 +126,18 @@ async function bringUp(overrides = {}) {
           { provider: 'oai', model: 'mock-noendpoint' },
           { provider: 'oai', model: 'mock-echo' },
         ],
+      },
+      { alias: 'mix-chat', targets: [{ provider: 'mix', model: 'mock-echo' }] },
+      { alias: 'mix-resp', targets: [{ provider: 'mix', model: 'mock-resp' }] },
+      { alias: 'mix2-chat', targets: [{ provider: 'mix2', model: 'mock-echo' }] },
+      { alias: 'mix2-resp', targets: [{ provider: 'mix2', model: 'mock-resp' }] },
+      {
+        alias: 'ua-plain',
+        targets: [{ provider: 'uagate', model: 'mock-uaonly' }],
+      },
+      {
+        alias: 'ua-fixed',
+        targets: [{ provider: 'uagate-fixed', model: 'mock-uaonly' }],
       },
       {
         alias: 'badrequest-only',
@@ -663,6 +695,160 @@ test('所有候选都因路由原因失败时，502 要逐个列出原因，并�
     assert.match(body, /已停用|responses/i, `应列出第二个候选的原因：${body}`);
     assert.match(body, /2 个候选全部失败/, '应说明试了几个候选');
     assert.match(body, /Responses API/, '应点明有的站要求 Responses API');
+  } finally {
+    await h.close();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 3c. 按模型覆盖接口（同一台站，不同模型走不同端点）
+ * ------------------------------------------------------------------ */
+
+test('按模型覆盖接口：站级 chat 的站，可以把某个模型单独指到 responses', async () => {
+  const h = await bringUp();
+  try {
+    const plain = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'mix-chat', messages: [{ role: 'user', content: 'a' }] }),
+    });
+    assert.equal(plain.status, 200, await plain.clone().text());
+    assert.equal(h.mock.requests.at(-1).path, '/v1/chat/completions', '默认还是 chat');
+
+    const overridden = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'mix-resp', messages: [{ role: 'user', content: 'b' }] }),
+    });
+    assert.equal(overridden.status, 200, await overridden.clone().text());
+    assert.match((await overridden.json()).choices[0].message.content, /echo: b/);
+    assert.equal(
+      h.mock.requests.at(-1).path,
+      '/v1/responses',
+      '被覆盖的模型必须走它自己的端点',
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test('按模型覆盖接口：站级 responses 的站，可以让某个模型回退到 chat', async () => {
+  const h = await bringUp();
+  try {
+    const toChat = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'mix2-chat', messages: [{ role: 'user', content: 'c' }] }),
+    });
+    assert.equal(toChat.status, 200, await toChat.clone().text());
+    assert.equal(h.mock.requests.at(-1).path, '/v1/chat/completions', '按模型回退到 chat');
+
+    const stationDefault = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'mix2-resp', messages: [{ role: 'user', content: 'd' }] }),
+    });
+    assert.equal(stationDefault.status, 200, await stationDefault.clone().text());
+    assert.equal(h.mock.requests.at(-1).path, '/v1/responses', '没覆盖的沿用站级默认');
+  } finally {
+    await h.close();
+  }
+});
+
+test('按模型覆盖接口：anthropic 客户端也走同一条覆盖（两跳仍然成立）', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'mix-resp',
+        max_tokens: 32,
+        messages: [{ role: 'user', content: 'e' }],
+      }),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    assert.match((await res.json()).content[0].text, /echo: e/);
+    assert.equal(h.mock.requests.at(-1).path, '/v1/responses');
+  } finally {
+    await h.close();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 4c. 按客户端指纹放行的站（实测报文：This service only supports Codex CLI…）
+ * ------------------------------------------------------------------ */
+
+test('按客户端放行的站：没设 userAgent 就是不通，且 502 要给出可照做的提示', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'ua-plain', messages: [{ role: 'user', content: 'x' }] }),
+    });
+    assert.equal(res.status, 502, await res.clone().text());
+    const body = await res.text();
+    assert.match(body, /only supports Codex CLI/, '要把上游原话带回来');
+    // 这类失败最容易被误判成「模型不对」或「key 失效」，必须点明真正的原因
+    assert.match(body, /按客户端指纹放行/, `应给出提示：${body}`);
+    assert.match(body, /User-Agent/, '提示要指出可照做的动作');
+  } finally {
+    await h.close();
+  }
+});
+
+test('按客户端放行的站：显式设了 userAgent 就能通', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'ua-fixed', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    assert.match((await res.json()).choices[0].message.content, /echo: hi/);
+
+    const sent = h.mock.requests.at(-1);
+    assert.equal(sent.headers['user-agent'], 'claude-cli/1.0.0');
+  } finally {
+    await h.close();
+  }
+});
+
+test('配置的 User-Agent 必须赢过客户端透传的那个（曾经的顺序是反的）', async () => {
+  const h = await bringUp();
+  try {
+    // 客户端自称 curl —— 按 UA 放行的站会拒掉它。
+    // 但配置里显式写了它认的 UA，显式配置必须赢，否则「设了却不生效」。
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'user-agent': 'curl/8.0.1' },
+      body: JSON.stringify({ model: 'ua-fixed', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+
+    const sent = h.mock.requests.at(-1);
+    assert.equal(
+      sent.headers['user-agent'],
+      'claude-cli/1.0.0',
+      '配置里显式的 UA 必须覆盖客户端透传的，否则面板里设了也不生效',
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test('反过来：配置里没写 UA 时，仍要尽量透传客户端的（不少站靠它放行）', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'user-agent': 'claude-cli/2.1.0' },
+      body: JSON.stringify({ model: 'ua-plain', messages: [{ role: 'user', content: 'x' }] }),
+    });
+    assert.equal(res.status, 200, res.status === 200 ? undefined : await res.clone().text());
+    assert.equal(h.mock.requests.at(-1).headers['user-agent'], 'claude-cli/2.1.0');
   } finally {
     await h.close();
   }

@@ -159,6 +159,40 @@ export function wantsResponsesApi(bodyText: string): boolean {
   return /responses\s*api|\/(v1\/)?responses\b/i.test(bodyText);
 }
 
+/**
+ * 「该站按客户端指纹放行」的证据。
+ *
+ * 实测报文：`This service only supports Codex CLI, Claude Code and Gemini CLI.`
+ * 这类站不看 key 对不对，只看请求像不像它认可的客户端 —— 排查时很容易误判成
+ * 「模型不对」或「key 失效」，所以单独识别出来给出提示。
+ */
+const CLIENT_GATE_RES: RegExp[] = [
+  /only\s+support[s]?\s+[^\n]{0,60}(CLI|Codex|Claude|Gemini)/i,
+  /(仅|只)支持[^\n]{0,24}(CLI|客户端|Codex|Claude|Gemini)/,
+  /(请|需)使用[^\n]{0,16}(官方)?[^\n]{0,8}(客户端|CLI)/,
+  /unsupported[_\s-]?(client|user[-_]?agent)/i,
+  /(user[-_]?agent|客户端)[^\n]{0,30}(not\s*(allowed|supported)|invalid|blocked|forbidden|不(被)?允许|不支持)/i,
+];
+
+export function clientGateEvidence(bodyText: string): string | undefined {
+  if (!bodyText) return undefined;
+  for (const re of CLIENT_GATE_RES) {
+    const m = re.exec(bodyText);
+    if (m) return m[0].replace(/\s+/g, ' ').trim().slice(0, 70);
+  }
+  return undefined;
+}
+
+/** 给「按客户端放行」这类失败配一句能照着做的提示。 */
+export function clientGateHint(bodyText: string): string | undefined {
+  const ev = clientGateEvidence(bodyText);
+  if (!ev) return undefined;
+  return (
+    `该站按客户端指纹放行（识别到「${ev}」）。网关默认透传客户端的 User-Agent，` +
+    '而这个站只认特定客户端 —— 在该上游的「User-Agent」里显式写一个它认的值即可稳定。'
+  );
+}
+
 export type UpstreamVerdict =
   | { kind: 'retry'; reason: string }
   | { kind: 'client-error'; reason: string };

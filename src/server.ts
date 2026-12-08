@@ -41,6 +41,7 @@ import {
   availableModels,
   classifyUpstreamFailure,
   dispatch,
+  clientGateHint,
   resolveCandidates,
   wantsResponsesApi,
   type AttemptResult,
@@ -312,6 +313,12 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
 
     const provider = resolvedProvider(raw);
     const adapter = adapterForPath(TEST_PATH);
+    /** 失败时补一句能照做的提示（比如「该站按客户端放行」）。 */
+    const withHint = (o: TestOutcome): TestOutcome => {
+      const hint = o.error ? clientGateHint(o.error) : undefined;
+      return hint ? { ...o, hint } : o;
+    };
+
     const finish = (o: TestOutcome): TestOutcome => {
       log.request({
         ts: t0,
@@ -326,7 +333,8 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         ...(o.usage ? { usage: o.usage } : {}),
         ...(o.error ? { error: o.error } : {}),
       });
-      return o;
+      // 所有出口都从这里走，所以在这里统一补提示最不容易漏
+      return withHint(o);
     };
 
     if (!adapter) {
@@ -1255,6 +1263,9 @@ function summarizeFailures(alias: string, failures: AttemptRecord[]): string {
 
   // 有站要求 Responses API 是最容易误判的一种失败 —— 看起来像「模型不对」，
   // 其实是「端点不对」。点明它，别让人白折腾分组。
+  const gate = failures.map((f) => clientGateHint(f.error ?? '')).find(Boolean);
+  if (gate) out.push('', `提示：${gate}`);
+
   if (failures.some((f) => wantsResponsesApi(f.error ?? ''))) {
     out.push(
       '',

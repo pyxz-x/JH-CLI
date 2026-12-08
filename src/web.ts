@@ -18,7 +18,14 @@ import { readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import type { Config, GatewayKey, ProviderConfig, RouteConfig, RouteTarget } from './types.ts';
+import type {
+  Config,
+  EndpointKind,
+  GatewayKey,
+  ProviderConfig,
+  RouteConfig,
+  RouteTarget,
+} from './types.ts';
 import {
   configWarnings,
   findProvider,
@@ -72,6 +79,8 @@ export interface TestOutcome {
   sample?: string;
   /** 失败原因（已脱敏）。 */
   error?: string;
+  /** 可照做的下一步建议（例如「该站按客户端放行」）。 */
+  hint?: string;
   usage?: { inputTokens?: number; outputTokens?: number };
 }
 
@@ -313,6 +322,8 @@ export function buildState(api: AdminApi): unknown {
         keyDisplay: info.keyDisplay,
         authStyle: p.authStyle ?? null,
         responsesPath: p.responsesPath ?? null,
+        userAgent: p.userAgent ?? null,
+        modelEndpoints: p.modelEndpoints ?? null,
         headers: p.headers ?? null,
         models: p.models ?? [],
         enabled: p.enabled !== false,
@@ -544,6 +555,28 @@ export function readProviderInput(
   const streamUsage = takeBool(o, 'streamUsage', errors, existing?.streamUsage);
   const anthropicVersion = takeString(o, 'anthropicVersion', errors, existing?.anthropicVersion);
   const responsesPath = takeString(o, 'responsesPath', errors, existing?.responsesPath);
+  const userAgent = takeString(o, 'userAgent', errors, existing?.userAgent);
+
+  // modelEndpoints: { 模型名: 'chat' | 'responses' | 'messages' }
+  let modelEndpoints: Record<string, EndpointKind> | undefined = existing?.modelEndpoints;
+  if ('modelEndpoints' in o) {
+    const raw = o.modelEndpoints;
+    if (raw === null || raw === '') {
+      modelEndpoints = undefined;
+    } else if (!isRec(raw)) {
+      errors.push('modelEndpoints 必须是 { "模型名": "chat|responses|messages" } 形式的对象');
+    } else {
+      const next: Record<string, EndpointKind> = {};
+      for (const [m, kind] of Object.entries(raw)) {
+        if (kind !== 'chat' && kind !== 'responses' && kind !== 'messages') {
+          errors.push(`modelEndpoints['${m}'] 只能是 chat | responses | messages`);
+          continue;
+        }
+        next[m] = kind;
+      }
+      modelEndpoints = Object.keys(next).length > 0 ? next : undefined;
+    }
+  }
   const note = takeString(o, 'note', errors, existing?.note);
 
   if (errors.length > 0) return { errors };
@@ -564,6 +597,8 @@ export function readProviderInput(
   if (streamUsage !== undefined) value.streamUsage = streamUsage;
   if (anthropicVersion) value.anthropicVersion = anthropicVersion;
   if (responsesPath) value.responsesPath = responsesPath;
+  if (userAgent) value.userAgent = userAgent;
+  if (modelEndpoints) value.modelEndpoints = modelEndpoints;
   if (note) value.note = note;
   return { value, errors: [] };
 }

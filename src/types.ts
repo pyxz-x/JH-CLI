@@ -31,6 +31,27 @@ export type WireProtocol = 'openai' | 'anthropic';
  */
 export type ProviderType = 'openai' | 'anthropic' | 'responses';
 
+/**
+ * 调用某个上游模型时该走哪个接口。
+ *
+ * 为什么需要它：同一台站常常对 A 模型开着 chat/completions，对 B 模型只开
+ * responses（分组/渠道差异）。站级一个 type 表达不了，所以允许按模型覆盖。
+ */
+export type EndpointKind = 'chat' | 'responses' | 'messages';
+
+export const ENDPOINT_PATHS: Record<EndpointKind, string> = {
+  chat: '/v1/chat/completions',
+  responses: '/v1/responses',
+  messages: '/v1/messages',
+};
+
+/** EndpointKind → 上游方言。 */
+export const ENDPOINT_DIALECT: Record<EndpointKind, ProviderType> = {
+  chat: 'openai',
+  responses: 'responses',
+  messages: 'anthropic',
+};
+
 /* ------------------------------------------------------------------ *
  * 配置模型  (~/.juhe/config.json)
  * ------------------------------------------------------------------ */
@@ -54,7 +75,16 @@ export interface ProviderConfig {
   apiKey?: string;
   /** 鉴权头风格。openai 默认 bearer，anthropic 默认 x-api-key。 */
   authStyle?: 'bearer' | 'x-api-key' | 'none';
-  /** 额外请求头（部分中转站需要自定义 UA 或渠道标识）。 */
+  /**
+   * 强制使用的 User-Agent。
+   *
+   * 有些中转站按客户端指纹放行（报文形如「This service only supports Codex CLI,
+   * Claude Code and Gemini CLI.」）。网关默认透传客户端的 UA，但面板里点「测试」
+   * 是没有客户端 UA 的；给上游显式设一个，行为就稳定了。
+   * 留空 = 透传客户端 UA，没有则用 juhe/<版本>。
+   */
+  userAgent?: string;
+  /** 额外请求头（部分中转站需要自定义渠道标识）。比推导出的默认值优先。 */
   headers?: Record<string, string>;
   /**
    * responses 方言专属：该站实际挂在哪个路径。
@@ -67,6 +97,13 @@ export interface ProviderConfig {
   streamUsage?: boolean;
   /** 声明该上游可用的模型名（用于 /v1/models 合成与兜底解析）。 */
   models?: string[];
+  /**
+   * 按模型覆盖接口类型。键是**上游真实模型名**，值是走哪个接口。
+   * 用 `'*'` 作为键可覆盖该站全部模型。未列出的沿用 `type`。
+   *
+   *   { "gpt-6-sol": "responses", "gpt-6.1-sol": "chat" }
+   */
+  modelEndpoints?: Record<string, EndpointKind>;
   /** false 时路由跳过该上游。默认 true。 */
   enabled?: boolean;
   /** 并发上限。默认取 config.defaults.concurrency。 */

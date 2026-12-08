@@ -211,6 +211,17 @@ Responses 与 chat 不是小改，转换器处理三处根本差异：请求体�
 vs `messages`）、工具定义（扁平 vs 嵌套 `function`）、流式事件（语义事件 vs delta 分片）。
 客户端说 anthropic 时会走两跳（anthropic → chat → responses），复用已有并测过的转换器。
 
+**同一台站上，不同模型可能走不同接口**（分组/渠道差异）—— 用 `modelEndpoints` 按模型覆盖，
+不写就沿用 `type`：
+
+```bash
+juhe provider add xingchi --type openai --base https://api.xingchiapi.com/v1 \
+  --key '${XINGCHI_KEY}' --model-endpoints 'gpt-6-astra=responses'
+```
+
+面板里就是模型列表每行右侧的下拉（`/v1/chat/completions` / `/v1/responses` / `/v1/messages`），
+`默认` 表示沿用站级 `type`。键用 `'*'` 可覆盖该站全部模型。
+
 > 少数中转站把 Responses 挂在别的路径上，用 `responsesPath` 覆盖，默认 `/v1/responses`。
 >
 > 顺带一提：`/v1/models` 探活（`juhe doctor`）对只认 Responses 的站可能不准 ——
@@ -332,7 +343,12 @@ juhe config path|show
 | 端点已停用 / 要求换端点 | `本站已停用 /v1/chat/completions 接口，请改用 /v1/responses` | 换站 |
 | 渠道不可用 | `无可用渠道` / `No available channel` | 换站 |
 | 结构化错误码 | `model_not_found` / `unsupported_model` | 换站 |
+| 按客户端指纹放行 | `This service only supports Codex CLI, Claude Code and Gemini CLI` | 换站，并提示给该上游设 `User-Agent` |
 | 纯粹的请求错误 | `messages: field required` / `invalid temperature` | **不换站**，原样回传 |
+
+**关于按客户端放行的站**：网关默认透传客户端的 `User-Agent`，所以 Claude Code 直连能过；
+但面板里的「测试」没有客户端 UA。在这类上游的「User-Agent」字段里显式写一个它认的值，
+行为就稳定了。**显式配置永远赢过客户端的** —— 这一条之前是反的（配置被透传值覆盖），已修。
 
 另有**熔断**：单个上游连续失败达阈值（默认 3）即打开，冷却 30s 后放行一个探针，
 探针成功则关闭。一次成功即重置计数 —— 健康的站不会因为偶发故障被踢出。
@@ -412,6 +428,10 @@ juhe models           # 客户端实际能选到的模型名（已去重）
       "baseUrl": "https://relay-a.example.com/v1",
       "apiKey": "${RELAY_A_KEY}",
       "headers": { "X-Channel": "vip" },
+      "userAgent": "claude-cli/2.1.0", // 可选：强制 UA（有些站按客户端放行）
+      "modelEndpoints": {              // 可选：按模型覆盖接口，默认沿用 type
+        "gpt-6-astra": "responses"
+      },
       "rpm": 600,                      // 每分钟请求上限（令牌桶）
       "concurrency": 8,                // 并发上限（信号量）
       "streamUsage": true,             // 流式时带上 stream_options.include_usage
@@ -438,6 +458,9 @@ juhe models           # 客户端实际能选到的模型名（已去重）
 ```
 
 `baseUrl` 写不写 `/v1` 都对 —— 拼接时会自动去重路径重叠段。
+
+每次写配置都会把**上一版**留成 `config.json.bak`（权限同样 600）。手写坏、或设错
+`JUHE_HOME` 导致写到别的文件时，至少能回退一步。所有写命令也会打印实际写入的路径。
 
 ### 热重载
 

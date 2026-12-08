@@ -60,6 +60,7 @@ const MODELS = [
   'mock-badstream',
   'mock-echokey',
   'mock-groupdenied',
+  'mock-uaonly',
   'mock-noendpoint',
   'mock-resp',
   'mock-badrequest',
@@ -67,6 +68,7 @@ const MODELS = [
 
 /** 故障标记按「更具体的先匹配」排列。 */
 const FAULTS = [
+  'uaonly',
   'echokey',
   'groupdenied',
   'noendpoint',
@@ -706,6 +708,14 @@ async function handle(req, res, requests) {
   if (fault === 'rate') {
     sendError(res, 429, 'mock rate limited', { 'retry-after': '1' });
     return;
+  }
+  if (fault === 'uaonly') {
+    // 复刻真实报文：按客户端指纹放行，只认特定 CLI 的 User-Agent
+    const ua = String(req.headers['user-agent'] || '');
+    if (!/claude-cli|codex|gemini-cli/i.test(ua)) {
+      sendError(res, 404, 'This service only supports Codex CLI, Claude Code and Gemini CLI.');
+      return;
+    }
   }
   if (fault === 'groupdenied') {
     // 「本分组不支持模型 X」——本质是这个站供不了这个模型，属于路由问题而非请求问题

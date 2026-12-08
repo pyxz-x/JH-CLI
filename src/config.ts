@@ -6,7 +6,14 @@
  * 这样配置文件可以安全地进版本库。
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
 import { chmodSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -25,6 +32,11 @@ export const JUHE_HOME: string =
 
 export function configPath(): string {
   return join(JUHE_HOME, 'config.json');
+}
+
+/** 上一版配置的路径（saveConfig 每次都会留一份）。 */
+export function configBackupPath(): string {
+  return `${configPath()}.bak`;
 }
 
 export function logDir(): string {
@@ -120,10 +132,20 @@ export function loadConfig(): Config {
   return applyDefaults(parsed as Partial<Config>);
 }
 
-/** 原子写入，权限 0600。 */
+/** 原子写入，权限 0600；同时把**上一版**留成 config.json.bak。 */
 export function saveConfig(cfg: Config): void {
   ensureHome();
   const p = configPath();
+  // 留一份上一版：手写坏、或工具写错目标路径时，至少能回退一步。
+  // 只保留一代 —— 目的是「撤销最近一次改动」，不是做版本管理。
+  if (existsSync(p)) {
+    try {
+      copyFileSync(p, `${p}.bak`);
+      chmodSync(`${p}.bak`, 0o600);
+    } catch {
+      /* 留不下备份不该阻断保存本身 */
+    }
+  }
   const tmp = `${p}.tmp-${process.pid}`;
   writeFileSync(tmp, `${JSON.stringify(cfg, null, 2)}\n`, { mode: 0o600 });
   renameSync(tmp, p);
@@ -174,6 +196,11 @@ export function validateConfig(cfg: Config): string[] {
     if (p.apiKey) {
       for (const name of unresolvedEnvNames(p.apiKey)) {
         out.push(`provider ${p.id}: 环境变量未设置 \${${name}}`);
+      }
+    }
+    for (const [m, kind] of Object.entries(p.modelEndpoints ?? {})) {
+      if (kind !== 'chat' && kind !== 'responses' && kind !== 'messages') {
+        out.push(`provider ${p.id}: modelEndpoints['${m}'] 只能是 chat | responses | messages`);
       }
     }
     if (p.concurrency !== undefined && p.concurrency < 1) {
@@ -439,6 +466,31 @@ export function resolvedProvider(p: ProviderConfig): ProviderConfig {
       ? Object.fromEntries(Object.entries(p.headers).map(([k, v]) => [k, expandEnv(v)]))
       : undefined,
   };
+}
+
+/**
+ * 「调用这个上游的这个模型」实际该用哪种方言。
+ *
+ * 站级 `type` 是默认值；`modelEndpoints` 按模型覆盖，键 `'*'` 覆盖全站。
+ * 单列这个函数是因为上游四种组合（站级 × 模型级）到处都要判断，
+ * 散着写迟早会出现两处不一致。
+ */
+export function dialectOf(
+  provider: ProviderConfig,
+  model: string,
+): ProviderConfig['type'] {
+  const map = provider.modelEndpoints;
+  const kind = map?.[model] ?? map?.['*'];
+  if (kind === 'chat') return 'openai';
+  if (kind === 'responses') return 'responses';
+  if (kind === 'messages') return 'anthropic';
+  return provider.type;
+}
+
+/** 按模型解析出实际要用的方言，回一个 provider 视图（type 已被覆盖）。 */
+export function withDialect(provider: ProviderConfig, model: string): ProviderConfig {
+  const t = dialectOf(provider, model);
+  return t === provider.type ? provider : { ...provider, type: t };
 }
 
 export function findProvider(cfg: Config, id: string): ProviderConfig | undefined {

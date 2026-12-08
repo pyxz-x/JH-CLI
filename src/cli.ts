@@ -14,6 +14,7 @@ import { DEFAULT_CONFIG, type Config, type GatewayKey, type ProviderConfig } fro
 import {
   JUHE_HOME,
   configExists,
+  configBackupPath,
   configPath,
   configWarnings,
   ensureHome,
@@ -375,6 +376,8 @@ function providerAdd(args: string[]): number {
     options: {
       type: { type: 'string', short: 't' },
       'responses-path': { type: 'string' },
+      'user-agent': { type: 'string' },
+      'model-endpoints': { type: 'string' },
       base: { type: 'string', short: 'b' },
       key: { type: 'string', short: 'k' },
       models: { type: 'string', short: 'm' },
@@ -424,15 +427,41 @@ function providerAdd(args: string[]): number {
   if (values.concurrency) prov.concurrency = positiveInt(values.concurrency, 'concurrency');
   if (values.version) prov.anthropicVersion = values.version;
   if (values['responses-path']) prov.responsesPath = values['responses-path'];
+  if (values['user-agent']) prov.userAgent = values['user-agent'];
+  if (values['model-endpoints']) {
+    const map: Record<string, 'chat' | 'responses' | 'messages'> = {};
+    for (const pair of values['model-endpoints'].split(',')) {
+      const i = pair.lastIndexOf('=');
+      if (i <= 0) throw new Error(`--model-endpoints 每项应为 'model=chat|responses|messages'，收到 '${pair.trim()}'`);
+      const model = pair.slice(0, i).trim();
+      const kind = pair.slice(i + 1).trim();
+      if (kind !== 'chat' && kind !== 'responses' && kind !== 'messages') {
+        throw new Error(`接口类型只能是 chat | responses | messages，收到 '${kind}'`);
+      }
+      map[model] = kind;
+    }
+    prov.modelEndpoints = map;
+  }
   if (Object.keys(headers).length > 0) prov.headers = headers;
   if (values['no-stream-usage']) prov.streamUsage = false;
   if (values.note) prov.note = values.note;
 
   const cfg = requireConfig();
-  saveConfig(upsertProvider(cfg, prov));
+  save(upsertProvider(cfg, prov));
   out(`${green('✔')} 已保存上游 ${bold(id)} ${dim(`(${type} · ${prov.baseUrl})`)}`);
   out(dim(`  探活: juhe doctor ${id}`));
   return 0;
+}
+
+/**
+ * 保存配置，并明示写到了哪个文件。
+ *
+ * 加这一行是因为踩过：设错 JUHE_HOME（或忘了设）时，命令会静默写到另一个
+ * 配置文件里，把真实配置覆盖掉，而输出看起来一切正常。
+ */
+function save(cfg: Config): void {
+  saveConfig(cfg);
+  out(dim(`  → 写入 ${configPath()}`));
 }
 
 function positiveInt(raw: string, name: string): number {
@@ -447,7 +476,7 @@ function providerRemove(args: string[]): number {
   const cfg = requireConfig();
   if (!findProvider(cfg, id)) throw new Error(`没有这个上游: ${id}`);
   const affected = cfg.routes.filter((r) => r.targets.some((t) => t.provider === id));
-  saveConfig(removeProvider(cfg, id));
+  save(removeProvider(cfg, id));
   out(`${green('✔')} 已删除 ${bold(id)}`);
   for (const r of affected) out(dim(`  路由 ${r.alias} 已相应收缩`));
   return 0;
@@ -459,7 +488,7 @@ function providerToggle(args: string[], enabled: boolean): number {
   const cfg = requireConfig();
   const p = findProvider(cfg, id);
   if (!p) throw new Error(`没有这个上游: ${id}`);
-  saveConfig(upsertProvider(cfg, { ...p, enabled }));
+  save(upsertProvider(cfg, { ...p, enabled }));
   out(`${green('✔')} ${bold(id)} 已${enabled ? '启用' : '停用'}`);
   return 0;
 }
@@ -528,7 +557,7 @@ function routeSet(args: string[]): number {
     }
   }
   const strategy = values.priority ? 'priority' : values.balance ? 'balance' : undefined;
-  saveConfig(setRoute(cfg, alias, targets, strategy));
+  save(setRoute(cfg, alias, targets, strategy));
   out(`${green('✔')} 路由 ${bold(alias)} ↓`);
   out(`  ${targets.map(formatTarget).join(', ')}`);
   return 0;
@@ -538,7 +567,7 @@ function routeRemove(args: string[]): number {
   const alias = args[0];
   if (!alias) throw new Error('用法: juhe route rm <别名>');
   const cfg = requireConfig();
-  saveConfig(removeRoute(cfg, alias));
+  save(removeRoute(cfg, alias));
   out(`${green('✔')} 已删除路由 ${bold(alias)}`);
   return 0;
 }
@@ -617,7 +646,7 @@ function keyNew(args: string[]): number {
   const next: Config = { ...cfg, keys: [...cfg.keys, key] };
   // 只要开了 key，就顺手把 auth 切到 key —— 否则新密钥毫无意义。
   if (next.auth === 'none') next.auth = 'key';
-  saveConfig(next);
+  save(next);
 
   out(`${green('✔')} 已创建网关密钥 ${bold(name)}`);
   out();
@@ -634,7 +663,7 @@ function keyRemove(args: string[]): number {
   const cfg = requireConfig();
   const keys = cfg.keys.filter((k) => k.name !== target && k.key !== target);
   if (keys.length === cfg.keys.length) throw new Error(`没有找到密钥: ${target}`);
-  saveConfig({ ...cfg, keys });
+  save({ ...cfg, keys });
   out(`${green('✔')} 已删除网关密钥 ${bold(target)}`);
   return 0;
 }

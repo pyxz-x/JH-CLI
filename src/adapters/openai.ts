@@ -7,7 +7,7 @@
  */
 
 import type { Adapter, BuildContext, BuiltRequest, WrapContext } from '../types.ts';
-import { joinUrl } from '../config.ts';
+import { joinUrl, withDialect } from '../config.ts';
 import {
   anthropicToOpenAIResponse,
   anthropicToOpenAIStream,
@@ -68,7 +68,10 @@ export const openaiAdapter: Adapter = {
     return PATHS.has(path);
   },
 
-  build(ctx: BuildContext): BuiltRequest {
+  build(rawCtx: BuildContext): BuiltRequest {
+    // 站级 type 只是默认值；同一台站可能对 A 模型开 chat、对 B 模型只开 responses。
+    // 这里把 provider 换成一个「方言已按模型解析」的视图，下面的逻辑就不用关心来源。
+    const ctx: BuildContext = { ...rawCtx, provider: withDialect(rawCtx.provider, rawCtx.model) };
     if (ctx.provider.type === 'anthropic') {
       if (ctx.path !== '/v1/chat/completions') {
         throw new Error(
@@ -131,7 +134,8 @@ export const openaiAdapter: Adapter = {
     };
   },
 
-  wrap(res: Response, ctx: WrapContext): Response | Promise<Response> {
+  wrap(res: Response, rawCtx: WrapContext): Response | Promise<Response> {
+    const ctx: WrapContext = { ...rawCtx, provider: withDialect(rawCtx.provider, rawCtx.model) };
     if (isPassthrough(ctx.provider.type, ctx.protocol, ctx.path)) return res; // identity → 字节透传
     if (ctx.provider.type === 'responses') return fromResponses(res, ctx);
     return toOpenAIDialect(res, ctx);

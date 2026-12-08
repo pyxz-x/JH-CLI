@@ -880,6 +880,42 @@ test('POST /api/test：逐个实测候选 —— 成功的给内容样本，失�
   }
 });
 
+test('POST /api/test 对「按客户端放行」的站给出可照做的提示，设了 userAgent 就通', async () => {
+  const h = await bringUp();
+  try {
+    await h.call('POST', '/api/providers', {
+      id: 'gate',
+      type: 'openai',
+      baseUrl: `${h.mock.url}/v1`,
+      apiKey: 'sk-gate',
+    });
+
+    // 没设 UA：上游按客户端指纹拒掉，报的是「只支持 Codex CLI…」
+    const bad = await h.call('POST', '/api/test', { provider: 'gate', model: 'mock-uaonly' });
+    const o = bad.json.results[0];
+    assert.equal(o.ok, false, bad.text);
+    assert.match(o.error, /only supports Codex CLI/, '上游原话要带回来');
+    // 这类失败最容易被误判成「模型不对」或「key 失效」，必须点明真正的原因
+    assert.ok(o.hint, '应当给出提示');
+    assert.match(o.hint, /按客户端指纹放行/);
+    assert.match(o.hint, /User-Agent/, '提示要指出可照做的动作');
+
+    // 按提示设上 UA → 立刻通。这就是用户照着做的修复路径。
+    const patched = await h.call('PATCH', '/api/providers/gate', { userAgent: 'claude-cli/1.0.0' });
+    assert.equal(patched.status, 200, patched.text);
+
+    const good = await h.call('POST', '/api/test', { provider: 'gate', model: 'mock-uaonly' });
+    assert.equal(good.json.results[0].ok, true, good.text);
+    assert.match(good.json.results[0].sample, /echo: ping/);
+    assert.equal(readConfig().providers[0].userAgent, 'claude-cli/1.0.0');
+
+    // userAgent 也要能在面板状态里看到（编辑时回填）
+    assert.equal((await h.state).json.providers[0].userAgent, 'claude-cli/1.0.0');
+  } finally {
+    await h.close();
+  }
+});
+
 test('POST /api/test 是实测，不写进配置也不该打开熔断', async () => {
   const h = await bringUp();
   try {
