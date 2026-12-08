@@ -92,6 +92,7 @@ td.trunc{max-width:280px;overflow:hidden;text-overflow:ellipsis}
   border:1px solid var(--line);background:var(--panel2);color:var(--dim)}
 .badge.oa{color:#7ee787;border-color:#26512f}
 .badge.an{color:#ffa657;border-color:#5a3a15}
+.badge.resp{color:#a78bfa;border-color:#3d2f6b}
 .badge.off{color:var(--dim)}
 .badge.on{color:var(--ok);border-color:#26512f}
 .badge.err{color:var(--err);border-color:#5c2320}
@@ -217,6 +218,12 @@ const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const KEYS = 'juhe_key';
+const PROTO_LABEL = {
+  openai: 'Chat Completions',
+  anthropic: 'Messages',
+  responses: 'Responses',
+};
+
 const TABS = [['provider', '上游'], ['route', '路由'], ['key', '密钥'], ['log', '日志']];
 
 let S = null;          // GET /api/state
@@ -506,7 +513,8 @@ function renderProviders(banners) {
     return '<tr>'
       + '<td>' + dot + '<b class="mono">' + esc(p.id) + '</b>'
         + (p.note ? '<div class="hint">' + esc(p.note) + '</div>' : '') + '</td>'
-      + '<td><span class="badge ' + (p.type === 'openai' ? 'oa' : 'an') + '">' + p.type + '</span></td>'
+      + '<td><span class="badge ' + (p.type === 'openai' ? 'oa' : p.type === 'anthropic' ? 'an' : 'resp') + '">'
+        + (PROTO_LABEL[p.type] || p.type) + '</span></td>'
       + '<td class="trunc mono" title="' + esc(p.baseUrl) + '">' + esc(p.baseUrl) + '</td>'
       + '<td>' + (p.hasKey ? '<span class="num" title="真密钥不回传">' + esc(p.keyDisplay) + '</span>'
                            : '<span class="badge err">无密钥</span>') + '</td>'
@@ -532,7 +540,7 @@ function renderProviders(banners) {
       + ' · 点「测试」验证该站能不能出某个模型 · 点「编辑」改密钥（密钥从不回传到面板）</span>'
     + '</div>'
     + '<div class="scroll">' + (S.providers.length
-      ? '<table><thead><tr><th>ID</th><th>方言</th><th>Base URL</th><th>密钥</th><th>并发/RPM</th>'
+      ? '<table><thead><tr><th>ID</th><th>协议</th><th>Base URL</th><th>密钥</th><th>并发/RPM</th>'
         + '<th>请求</th><th>延迟</th><th>在途/排队</th><th>探活</th><th>状态</th><th></th></tr></thead><tbody>'
         + rows + '</tbody></table>'
       : '<div class="empty">还没有上游。点「添加上游」把中转站或官方 API 加进来。</div>') + '</div>';
@@ -787,10 +795,13 @@ function providerForm(p, mode) {
     : (mode === 'copy' ? '复制不带密钥，请重填' : 'sk-... 或 ${ENV_NAME}');
   return '<div class="row">'
     + F('id', 'ID', pv.id, { placeholder: 'relay-a', mono: true })
-    + '<label class="fit"><span>方言</span><select name="type">'
-    + '<option value="openai"' + (pv.type === 'anthropic' ? '' : ' selected') + '>openai（中转站/OpenAI 兼容）</option>'
-    + '<option value="anthropic"' + (pv.type === 'anthropic' ? ' selected' : '') + '>anthropic（Claude 官方）</option>'
-    + '<option value="responses"' + (pv.type === 'responses' ? ' selected' : '') + '>responses（Responses API）</option>'
+    + '<label class="fit"><span>接口协议</span><select name="type">'
+    + '<option value="openai"' + (pv.type === 'anthropic' || pv.type === 'responses' ? '' : ' selected')
+    + '>Chat Completions · /v1/chat/completions</option>'
+    + '<option value="anthropic"' + (pv.type === 'anthropic' ? ' selected' : '')
+    + '>Messages · /v1/messages</option>'
+    + '<option value="responses"' + (pv.type === 'responses' ? ' selected' : '')
+    + '>Responses · /v1/responses</option>'
     + '</select></label></div>'
     + F('baseUrl', 'Base URL', pv.baseUrl, { placeholder: 'https://relay.example.com/v1', mono: true, hint: '写不写 /v1 都行' })
     + F('apiKey', '上游密钥', '', { mono: true, placeholder: keyHint })
@@ -799,13 +810,13 @@ function providerForm(p, mode) {
         : '')
     + '<div><div class="hint" style="margin-bottom:5px">该站可用的模型'
     + ' <span style="color:var(--dim)">— 声明了才会出现在客户端的模型列表里；'
-    + '右侧可指定每个模型走哪个接口（默认沿用上方「方言」）</span></div>'
+    + '右侧可指定每个模型走哪个接口协议（默认沿用上方「接口协议」）</span></div>'
     + modelsPicker(pv.models || []) + '</div>'
     + '<details><summary>进阶</summary><div class="body">'
     + '<div class="grid2">'
     + '<label><span>鉴权头</span><select name="authStyle">'
       + ['', 'bearer', 'x-api-key', 'none'].map((v) => '<option value="' + v + '"'
-        + ((pv.authStyle ?? '') === v ? ' selected' : '') + '>' + (v === '' ? '自动（按方言）' : v) + '</option>').join('')
+        + ((pv.authStyle ?? '') === v ? ' selected' : '') + '>' + (v === '' ? '自动（按协议）' : v) + '</option>').join('')
     + '</select></label>'
     + F('rpm', 'RPM 上限', pv.rpm ?? '', { type: 'number', placeholder: '留空 = 不限' })
     + F('concurrency', '并发上限', pv.concurrency ?? '', { type: 'number', placeholder: '留空 = 默认 ' + (S ? S.defaults.concurrency : 8) })
@@ -819,7 +830,7 @@ function providerForm(p, mode) {
     + F('responsesPath', 'responses 路径', pv.responsesPath ?? '', {
         mono: true,
         placeholder: '/v1/responses',
-        hint: '仅 responses 方言用；留空即默认',
+        hint: '仅 responses 协议用；留空即默认',
       })
     + F('headers', '额外请求头（JSON）', pv.headers ? JSON.stringify(pv.headers) : '', { placeholder: '{"X-Channel":"vip"}' })
     + '<div class="chk"><input type="checkbox" name="enabled" id="en"' + (pv.enabled === false ? '' : ' checked')
@@ -1135,9 +1146,16 @@ document.addEventListener('click', async (ev) => {
           });
           const o = (r.results || [])[0];
           if (!o) throw new Error('没有返回结果');
-          out.innerHTML = tbox(o.ok, p.id + '/' + model + '  ' + (o.status || '—') + '  ' + dur(o.ms)
-            + '  ' + (o.ok ? (o.sample || '') : (o.error || ''))
-            + (o.hint ? '<div class="hint" style="margin-top:7px;line-height:1.7">' + esc(o.hint) + '</div>' : ''));
+          // 注意：提示必须拼在 tbox() **外面**。tbox 会对整段文本做 esc()，
+          // 塞进去的话 <div class="hint"> 就会被当成字面量显示出来。
+          out.innerHTML = tbox(
+            o.ok,
+            p.id + '/' + model + '  ' + (o.status || '—') + '  ' + dur(o.ms)
+              + '  ' + (o.ok ? (o.sample || '') : (o.error || '')),
+          )
+            + (o.hint
+                ? '<div class="hint" style="margin-top:7px;line-height:1.7">' + esc(o.hint) + '</div>'
+                : '');
         } catch (e) {
           out.innerHTML = tbox(false, e && e.message ? e.message : String(e));
         }

@@ -469,7 +469,7 @@ export function resolvedProvider(p: ProviderConfig): ProviderConfig {
 }
 
 /**
- * 「调用这个上游的这个模型」实际该用哪种方言。
+ * 「调用这个上游的这个模型」实际该用哪种协议。
  *
  * 站级 `type` 是默认值；`modelEndpoints` 按模型覆盖，键 `'*'` 覆盖全站。
  * 单列这个函数是因为上游四种组合（站级 × 模型级）到处都要判断，
@@ -487,7 +487,7 @@ export function dialectOf(
   return provider.type;
 }
 
-/** 按模型解析出实际要用的方言，回一个 provider 视图（type 已被覆盖）。 */
+/** 按模型解析出实际要用的协议，回一个 provider 视图（type 已被覆盖）。 */
 export function withDialect(provider: ProviderConfig, model: string): ProviderConfig {
   const t = dialectOf(provider, model);
   return t === provider.type ? provider : { ...provider, type: t };

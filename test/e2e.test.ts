@@ -290,7 +290,7 @@ test('anthropic 入口 + openai 上游：流式转换为合法 anthropic 事件�
     const text = deltas.map((e) => JSON.parse(e.data).delta.text ?? '').join('');
     assert.match(text, /echo: ping/, `实际文本: ${text}`);
 
-    // 上游收到的必须是 openai 方言的请求，且带 include_usage
+    // 上游收到的必须是 openai 协议的请求，且带 include_usage
     const sent = h.mock.requests.at(-1);
     assert.equal(sent.path, '/v1/chat/completions');
     assert.equal(sent.body.model, 'mock-echo');
@@ -505,7 +505,7 @@ test('anthropic 入口 + responses 上游：流式事件序列仍合法', async 
   }
 });
 
-test('responses 上游失败时错误体能正确转成入口方言', async () => {
+test('responses 上游失败时错误体能正确转成入口协议', async () => {
   const h = await bringUp();
   try {
     // mock-badjson 让上游回 200 + 坏 JSON，网关应判为上游故障
@@ -591,7 +591,7 @@ test('HTTP 200 但体内是坏 JSON 时转移到下一个', async () => {
   }
 });
 
-test('全部上游失败 → 502 且错误体符合入口方言', async () => {
+test('全部上游失败 → 502 且错误体符合入口协议', async () => {
   const h = await bringUp();
   try {
     const res = await fetch(`${h.url}/v1/messages`, {
@@ -917,7 +917,7 @@ test('未知模型 404 且提示可用别名', async () => {
   }
 });
 
-test('/v1/models 按入口方言返回别名', async () => {
+test('/v1/models 按入口协议返回别名', async () => {
   const h = await bringUp();
   try {
     const oa = await (await fetch(`${h.url}/v1/models`)).json();
@@ -940,7 +940,7 @@ test('/v1/models 按入口方言返回别名', async () => {
   }
 });
 
-test('方言只认路径，不认请求头：用 x-api-key 打 /v1/chat/completions 也必须是 OpenAI 方言', async () => {
+test('协议只认路径，不认请求头：用 x-api-key 打 /v1/chat/completions 也必须是 OpenAI 协议', async () => {
   const h = await bringUp();
   try {
     // 很多 OpenAI 客户端用 x-api-key 而不是 Authorization: Bearer。

@@ -1,7 +1,7 @@
 /**
  * 聚盒 (juhe) — 上游探活。
  *
- * 用 `GET {baseUrl}/v1/models` 作为健康检查：两种方言都有这个端点，
+ * 用 `GET {baseUrl}/v1/models` 作为健康检查：两种协议都有这个端点，
  * 免费、不消耗 token、还顺带把该站真实支持的模型列出来。
  *
  * CLI 的 `juhe doctor` 与 Web 的「一键探活」共用这一份实现。

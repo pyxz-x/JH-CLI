@@ -105,7 +105,7 @@ export function extractUpstreamMessage(status: number, bodyText: string, ct: str
   return `HTTP ${status}`;
 }
 
-/** 构造一个符合指定方言的错误响应。 */
+/** 构造一个符合指定协议的错误响应。 */
 export function errorResponse(
   status: number,
   message: string,

@@ -1,5 +1,5 @@
 /**
- * 聚盒 (juhe) — 入口为 Anthropic 方言的 adapter（Claude Code 走这条）。
+ * 聚盒 (juhe) — 入口为 Anthropic 协议的 adapter（Claude Code 走这条）。
  */
 
 import type { Adapter, BuildContext, BuiltRequest, ProviderConfig, WrapContext } from '../types.ts';
@@ -77,7 +77,7 @@ export const anthropicAdapter: Adapter = {
   },
 
   local(ctx: BuildContext, providers: ProviderConfig[]): Response | undefined {
-    // 所有候选都是 openai 方言时，count_tokens 没有对应端点可转发，本地估算。
+    // 所有候选都是 openai 协议时，count_tokens 没有对应端点可转发，本地估算。
     if (
       ctx.path === '/v1/messages/count_tokens' &&
       providers.length > 0 &&
@@ -90,7 +90,7 @@ export const anthropicAdapter: Adapter = {
 
   build(rawCtx: BuildContext): BuiltRequest {
     // 站级 type 只是默认值；同一台站可能对 A 模型开 chat、对 B 模型只开 responses。
-    // 这里把 provider 换成一个「方言已按模型解析」的视图，下面的逻辑就不用关心来源。
+    // 这里把 provider 换成一个「协议已按模型解析」的视图，下面的逻辑就不用关心来源。
     const ctx: BuildContext = { ...rawCtx, provider: withDialect(rawCtx.provider, rawCtx.model) };
     if (ctx.provider.type === 'responses') {
       // 两跳：anthropic → chat → responses。

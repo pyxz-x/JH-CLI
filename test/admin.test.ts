@@ -690,7 +690,7 @@ test('/v1/models 去重：同名模型挂在多个上游时只列一次，并带
       });
     }
 
-    // 用 Authorization: Bearer —— 请求头只用来看方言，路径定不下时才生效
+    // 用 Authorization: Bearer —— 请求头只用来看协议，路径定不下时才生效
     const res = await fetch(`${h.base}/v1/models`, {
       headers: { authorization: `Bearer ${KEY}` },
     });
@@ -914,6 +914,40 @@ test('POST /api/test 对「按客户端放行」的站给出可照做的提示�
 
     // userAgent 也要能在面板状态里看到（编辑时回填）
     assert.equal((await h.state).json.providers[0].userAgent, 'claude-cli/1.0.0');
+  } finally {
+    await h.close();
+  }
+});
+
+test('提示会按实际端点裁剪：已经走 responses 就不再劝你换端点', async () => {
+  const h = await bringUp();
+  try {
+    await h.call('POST', '/api/providers', {
+      id: 'g-chat',
+      type: 'openai',
+      baseUrl: `${h.mock.url}/v1`,
+      apiKey: 'k',
+    });
+    await h.call('POST', '/api/providers', {
+      id: 'g-resp',
+      type: 'openai',
+      baseUrl: `${h.mock.url}/v1`,
+      apiKey: 'k',
+      modelEndpoints: { 'mock-uaonly': 'responses' },
+    });
+
+    const viaChat = (await h.call('POST', '/api/test', { provider: 'g-chat', model: 'mock-uaonly' })).json.results[0];
+    const viaResp = (await h.call('POST', '/api/test', { provider: 'g-resp', model: 'mock-uaonly' })).json.results[0];
+
+    // 走 chat 的：两种原因都得提，先让人试换端点
+    assert.match(viaChat.hint, /端点不对/);
+    assert.match(viaChat.hint, /\/v1\/chat\/completions/);
+    assert.match(viaChat.hint, /User-Agent/);
+
+    // 已经走 responses 的：再劝人「换端点」只会让人怀疑工具在瞎猜
+    assert.match(viaResp.hint, /\/v1\/responses/);
+    assert.ok(!/端点不对/.test(viaResp.hint), `已走 responses 不该再劝换端点：${viaResp.hint}`);
+    assert.match(viaResp.hint, /User-Agent/);
   } finally {
     await h.close();
   }

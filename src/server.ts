@@ -1,7 +1,7 @@
 /**
  * 聚盒 (juhe) — HTTP 网关。
  *
- * 一个端口同时说两种方言：
+ * 一个端口同时说两种协议：
  *   /v1/messages            等 → Anthropic 客户端（Claude Code / Anthropic SDK）
  *   /v1/chat/completions    等 → OpenAI 客户端（Cline / Cherry Studio / 各类 SDK）
  *   /v1/models  /health  /stats → 管理用
@@ -42,6 +42,7 @@ import {
   classifyUpstreamFailure,
   dispatch,
   clientGateHint,
+  protocolPathFor,
   resolveCandidates,
   wantsResponsesApi,
   type AttemptResult,
@@ -104,14 +105,14 @@ function normalizePath(p: string): string {
 const OPENAI_AMBIENT = new Set(['openai']);
 
 /**
- * 判定入口方言。
+ * 判定入口协议。
  *
- * 铁律：**路径能定位方言时就只听路径的**。靠请求头猜方言非常危险 ——
+ * 铁律：**路径能定位协议时就只听路径的**。靠请求头猜协议非常危险 ——
  * 很多 OpenAI 客户端也用 `x-api-key` 而不是 `Authorization: Bearer`，
  * 一旦拿它当信号，那些客户端请求 `/v1/chat/completions` 就会被当成
- * Anthropic 方言处理，得到一个无法解析的响应体。
+ * Anthropic 协议处理，得到一个无法解析的响应体。
  *
- * 只有没有方言特征的路径（`/v1/models`、`/stats` 等）才退而看请求头。
+ * 只有没有协议特征的路径（`/v1/models`、`/stats` 等）才退而看请求头。
  */
 export function protocolForPath(path: string, req?: IncomingMessage): WireProtocol {
   if (path.startsWith('/v1/messages')) return 'anthropic';
@@ -228,7 +229,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
 
   /* ---------------- 「这个站能不能出这个模型」实测 ---------------- */
 
-  /** 实测统一走 chat/completions 入口，于是三种上游方言都会被真实转一遍。 */
+  /** 实测统一走 chat/completions 入口，于是三种上游协议都会被真实转一遍。 */
   const TEST_PATH = '/v1/chat/completions';
 
   /** 读流的前若干字节，直到满足条件 / 超时 / 到达上限。 */
@@ -258,7 +259,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   }
 
   /**
-   * 把一段 chat 方言的 SSE 文本里所有内容分片拼起来。
+   * 把一段 chat 协议的 SSE 文本里所有内容分片拼起来。
    *
    * 只取第一段是不够的 —— 上游常常把一句话切成好几段推，只显示首段
    * 会让人以为它只吐了一个词。
@@ -313,9 +314,13 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
 
     const provider = resolvedProvider(raw);
     const adapter = adapterForPath(TEST_PATH);
-    /** 失败时补一句能照做的提示（比如「该站按客户端放行」）。 */
+    /** 失败时补一句能照做的提示（比如「该站只放行特定客户端」）。 */
     const withHint = (o: TestOutcome): TestOutcome => {
-      const hint = o.error ? clientGateHint(o.error) : undefined;
+      // 带上实际打到的上游端点：如果本来就走 responses/messages，
+      // 提示就不该再劝人「换个端点」，那样只会让人怀疑工具在瞎猜。
+      const hint = o.error
+        ? clientGateHint(o.error, protocolPathFor(provider, req.model))
+        : undefined;
       return hint ? { ...o, hint } : o;
     };
 
@@ -739,7 +744,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         entry.ms = Date.now() - startedAt;
         await sendResponse(
           res,
-          errorResponse(502, redact(summarizeFailures(requestedModel, outcome.failures)), protocol),
+          errorResponse(502, redact(summarizeFailures(requestedModel, outcome.failures, cfg)), protocol),
           { protocol },
         );
         return;
@@ -946,7 +951,7 @@ async function attemptUpstream(a: AttemptArgs): Promise<AttemptResult> {
     if (verdict.kind === 'retry') {
       return { kind: 'retry', status: upstream.status, error: redact(`${verdict.reason}: ${message}`) };
     }
-    // 调用方自己的问题：按入口方言回传，不切换。
+    // 调用方自己的问题：按入口协议回传，不切换。
     // 这里必须脱敏 —— 上游 401/403 的响应体经常把收到的密钥原样回显，
     // 原样转发等于把密钥写进用户的 IDE 日志与 issue。
     const safe = redact(text);
@@ -1121,7 +1126,7 @@ async function sendResponse(
     if (finished) return;
     const idle = Date.now() - lastActivity;
     if (idle > (opts.idleTimeoutMs ?? 180_000)) {
-      // 上游已死，发一个方言正确的错误事件再收尾
+      // 上游已死，发一个协议正确的错误事件再收尾
       try {
         res.write(
           opts.protocol === 'anthropic'
@@ -1245,7 +1250,7 @@ function modelsResponse(cfg: Config, protocol: WireProtocol, key: GatewayKey | '
  * 每个站各自因为什么拒绝。三五个候选排下来，一眼就能看出是该换分组、
  * 该补 key，还是该换个站。
  */
-function summarizeFailures(alias: string, failures: AttemptRecord[]): string {
+function summarizeFailures(alias: string, failures: AttemptRecord[], cfg: Config): string {
   if (failures.length === 0) {
     return `没有可用于 '${alias}' 的上游候选 —— 检查这个别名有没有配候选，以及候选上游是否被停用。`;
   }
@@ -1263,7 +1268,15 @@ function summarizeFailures(alias: string, failures: AttemptRecord[]): string {
 
   // 有站要求 Responses API 是最容易误判的一种失败 —— 看起来像「模型不对」，
   // 其实是「端点不对」。点明它，别让人白折腾分组。
-  const gate = failures.map((f) => clientGateHint(f.error ?? '')).find(Boolean);
+  const gate = failures
+    .map((f) => {
+      const raw = cfg.providers.find((x) => x.id === f.provider);
+      return clientGateHint(
+        f.error ?? '',
+        raw ? protocolPathFor(raw, f.model) : undefined,
+      );
+    })
+    .find(Boolean);
   if (gate) out.push('', `提示：${gate}`);
 
   if (failures.some((f) => wantsResponsesApi(f.error ?? ''))) {

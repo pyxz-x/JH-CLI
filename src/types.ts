@@ -15,11 +15,11 @@
  * 线上协议
  * ------------------------------------------------------------------ */
 
-/** 客户端侧的方言（入口）。 */
+/** 客户端侧的协议（入口）。 */
 export type WireProtocol = 'openai' | 'anthropic';
 
 /**
- * 上游侧的方言。
+ * 上游侧的协议。
  *
  * openai    = OpenAI 的 Chat Completions（`/v1/chat/completions`），中转站的主流
  * anthropic = Anthropic Messages（`/v1/messages`）
@@ -45,7 +45,7 @@ export const ENDPOINT_PATHS: Record<EndpointKind, string> = {
   messages: '/v1/messages',
 };
 
-/** EndpointKind → 上游方言。 */
+/** EndpointKind → 上游协议。 */
 export const ENDPOINT_DIALECT: Record<EndpointKind, ProviderType> = {
   chat: 'openai',
   responses: 'responses',
@@ -64,7 +64,7 @@ export const ENDPOINT_DIALECT: Record<EndpointKind, ProviderType> = {
 export interface ProviderConfig {
   /** 唯一 id，也是 `provider:model` 显式路由里用的名字。 */
   id: string;
-  /** 上游说哪种方言。 */
+  /** 上游说哪种协议。 */
   type: ProviderType;
   /** 例如 `https://api.deepseek.com/v1`（可含路径，尾部斜杠会被规范化）。 */
   baseUrl: string;
@@ -87,7 +87,7 @@ export interface ProviderConfig {
   /** 额外请求头（部分中转站需要自定义渠道标识）。比推导出的默认值优先。 */
   headers?: Record<string, string>;
   /**
-   * responses 方言专属：该站实际挂在哪个路径。
+   * responses 协议专属：该站实际挂在哪个路径。
    * 少数中转站把 Responses 挂在 `/v1/responses` 之外，默认就是它。
    */
   responsesPath?: string;
@@ -211,7 +211,7 @@ export const DEFAULT_CONFIG: Omit<Config, 'providers' | 'routes' | 'keys'> & {
 
 /** 交给 adapter 的入口侧上下文。 */
 export interface BuildContext {
-  /** 客户端说的方言。 */
+  /** 客户端说的协议。 */
   protocol: WireProtocol;
   /** 客户端打的路径，例如 `/v1/messages`。 */
   path: string;
@@ -239,7 +239,7 @@ export interface BuiltRequest {
 
 /** adapter 包装上游响应时的上下文。 */
 export interface WrapContext {
-  /** 入口协议 —— 输出必须说这种方言。 */
+  /** 入口协议 —— 输出必须说这种协议。 */
   protocol: WireProtocol;
   path: string;
   stream: boolean;
@@ -262,7 +262,7 @@ export interface Adapter {
   /** 依据入口请求组装上游请求。 */
   build(ctx: BuildContext): BuiltRequest;
   /**
-   * 把上游响应包装成「说入口方言」的响应。
+   * 把上游响应包装成「说入口协议」的响应。
    *
    * 协议相同时必须原样返回（identity），以便响应体逐字节透传。
    */

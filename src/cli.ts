@@ -60,6 +60,15 @@ const yellow = (s: string): string => c('33', s);
 const cyan = (s: string): string => c('36', s);
 const magenta = (s: string): string => c('35', s);
 
+/** 协议标识 → 官方 API 名。配置里存的是标识（openai/anthropic/responses），给人看时用真名。 */
+const PROTO_LABEL: Record<'openai' | 'anthropic' | 'responses', string> = {
+  openai: 'Chat Completions',
+  anthropic: 'Messages',
+  responses: 'Responses',
+};
+const formatProtocol = (t: 'openai' | 'anthropic' | 'responses'): string =>
+  t === 'anthropic' ? yellow(PROTO_LABEL[t]) : t === 'responses' ? magenta(PROTO_LABEL[t]) : cyan(PROTO_LABEL[t]);
+
 function out(line = ''): void {
   process.stdout.write(`${line}\n`);
 }
@@ -162,7 +171,7 @@ export async function main(argv: string[]): Promise<number> {
 
 function printHelp(): void {
   out(`${bold('聚盒 juhe')} ${dim(`v${VERSION}`)} — 多上游 LLM API 聚合网关`);
-  out(dim('一个端口，同时说 OpenAI 与 Anthropic 两种方言。'));
+  out(dim('一个端口，同时说 OpenAI 与 Anthropic 两种协议。'));
   out();
   out(bold('初始化'));
   out('  juhe init                                创建配置（~/.juhe/config.json）');
@@ -356,14 +365,10 @@ function providerList(): number {
     return 0;
   }
   table(
-    ['ID', '方言', 'Base URL', '密钥', '并发', 'RPM', '状态', '模型数'],
+    ['ID', '协议', 'Base URL', '密钥', '并发', 'RPM', '状态', '模型数'],
     cfg.providers.map((p) => [
       bold(p.id),
-      p.type === 'anthropic'
-        ? cyan('anthropic')
-        : p.type === 'responses'
-          ? magenta('responses')
-          : cyan('openai'),
+      formatProtocol(p.type),
       normalizeBaseUrl(p.baseUrl),
       p.apiKey ? dim(maskKey(p.apiKey)) : dim('(无)'),
       String(p.concurrency ?? cfg.defaults.concurrency),
@@ -402,7 +407,9 @@ function providerAdd(args: string[]): number {
   if (!values.base) throw new Error('缺少 --base');
   const type = (values.type ?? 'openai') as ProviderConfig['type'];
   if (type !== 'openai' && type !== 'anthropic' && type !== 'responses') {
-    throw new Error(`--type 只能是 openai | anthropic | responses，收到 ${type}`);
+    throw new Error(
+      `--type 只能是 openai（Chat Completions）| anthropic（Messages）| responses（Responses），收到 ${type}`,
+    );
   }
 
   const headers: Record<string, string> = {};

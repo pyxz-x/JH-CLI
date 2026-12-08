@@ -183,18 +183,40 @@ export function clientGateEvidence(bodyText: string): string | undefined {
   return undefined;
 }
 
-/** 给「按客户端放行」这类失败配一句能照着做的提示。 */
-export function clientGateHint(bodyText: string): string | undefined {
+/** 协议方言 → 该模型实际打到的上游端点。 */
+export function protocolPathFor(
+  provider: { type: string; modelEndpoints?: Record<string, string> },
+  model: string,
+): string {
+  const kind = provider.modelEndpoints?.[model] ?? provider.modelEndpoints?.['*'];
+  const t = kind === 'chat' ? 'openai' : kind === 'responses' ? 'responses' : kind === 'messages' ? 'anthropic' : provider.type;
+  if (t === 'anthropic') return '/v1/messages';
+  if (t === 'responses') return '/v1/responses';
+  return '/v1/chat/completions';
+}
+
+/**
+ * 给「只放行特定客户端」这类失败配一句能照着做的提示。
+ *
+ * `onPath` 是本次实际打到的上游端点。带上它是因为这条报错有两种原因，
+ * 而如果本来就走 /v1/messages 或 /v1/responses，那「换端点」这条根本不适用 ——
+ * 对着已经换过端点的人再说一遍「试换端点」，只会让人怀疑工具在瞎猜。
+ */
+export function clientGateHint(bodyText: string, onPath?: string): string | undefined {
   const ev = clientGateEvidence(bodyText);
   if (!ev) return undefined;
-  // 实测教训：同一条「只支持 X CLI」报文有两种完全不同的原因，只提 UA 会把人带偏。
-  // openminds 那次真正的原因是端点 —— 这些客户端都不走 /v1/chat/completions。
+  const head = `该站只放行特定客户端（识别到「${ev}」）。`;
+  const ua =
+    '网关会把客户端的 User-Agent 透传给上游，而面板「测试」没有 UA —— ' +
+    '在该上游设一个 User-Agent 即可；用 Claude Code 直连时它自然就带上了。';
+
+  if (onPath && /^\/v1\/(responses|messages)/.test(onPath)) {
+    return `${head}本次已经走 ${onPath}，所以只剩客户端指纹这一种原因：${ua}`;
+  }
   return (
-    `该站只放行特定客户端（识别到「${ev}」）。两种常见原因，按顺序试：` +
-    '① 端点不对 —— 这类客户端走 /v1/messages 或 /v1/responses，而本次走的是 ' +
-    '/v1/chat/completions，把该模型的接口换掉试试；' +
-    '② 客户端指纹 —— 网关会透传客户端的 User-Agent，而面板「测试」没有 UA，' +
-    '给该上游设一个 User-Agent 即可。'
+    `${head}两种常见原因：① 端点不对 —— 这类客户端走 /v1/messages 或 /v1/responses，` +
+    `而本次走的是 ${onPath ?? '/v1/chat/completions'}，先试把该模型的接口协议换掉；` +
+    `② 客户端指纹 —— ${ua}`
   );
 }
 

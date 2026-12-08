@@ -30,7 +30,7 @@
 | 模型别名 | 客户端只认别名，网关翻译成任意上游的真实模型名：`sonnet → relay-a:claude-sonnet-4` |
 | 故障转移 | 只对「换个上游可能就好」的错误换站，且严格限定在首字节发给客户端之前 |
 | 同端口双协议 | `/v1/messages` 与 `/v1/chat/completions` 路径不冲突，一个进程全包 |
-| 三种上游方言 | `openai`（chat/completions）· `anthropic`（messages）· `responses`（Responses API） |
+| 三种上游协议 | `openai`（chat/completions）· `anthropic`（messages）· `responses`（Responses API） |
 | 配置 | 命令行与 Web 面板共用同一份 `config.json`，改动热重载生效，不需要重启 |
 | 部署 | 零依赖零构建，一条命令起服务：`juhe serve` |
 | 默认监听 | `0.0.0.0:28080` 开箱即局域网可达，出厂自带鉴权 |
@@ -192,15 +192,15 @@ sonnet → [ relay-a:claude-sonnet-4-20250514   weight 3 ]   ← 主池，加权
 
 ---
 
-## 上游方言
+## 上游协议
 
-上游按方言声明 `type`，网关负责与客户端方言对接。三种都支持：
+上游按协议声明 `type`，网关负责与客户端协议对接。三种都支持：
 
-| type | 上游说 | 用在哪 |
-| --- | --- | --- |
-| `openai` | `/v1/chat/completions` | 绝大多数中转站、OpenAI 兼容服务 |
-| `anthropic` | `/v1/messages` | Claude 官方与 Anthropic 兼容中转 |
-| `responses` | `/v1/responses` | 已停用 chat/completions、只留 Responses API 的站 |
+| `type` | 协议（官方名） | 端点 | 用在哪 |
+| --- | --- | --- | --- |
+| `openai` | Chat Completions API | `/v1/chat/completions` | 绝大多数中转站、OpenAI 兼容服务 |
+| `anthropic` | Messages API | `/v1/messages` | Claude 官方与 Anthropic 兼容中转 |
+| `responses` | Responses API | `/v1/responses` | 已停用 chat/completions、只留 Responses 的站 |
 
 ```bash
 # 只认 Responses 的站
@@ -251,6 +251,7 @@ juhe provider add xingchi --type openai --base https://api.xingchiapi.com/v1 \
 juhe init [--host H] [--port P] [--force] [--open]
 
 juhe provider add <id> --type openai|anthropic|responses --base <url> [--key K]
+                    # 对应 Chat Completions / Messages / Responses 三种 API 协议
                     [--responses-path /v1/responses]
                     [--models m1,m2] [--rpm N] [--concurrency N]
                     [--header 'Name: Value']... [--auth-style bearer|x-api-key|none]
@@ -278,10 +279,10 @@ juhe config path|show
 
 | 路径 | 说明 |
 | --- | --- |
-| `POST /v1/messages` | Anthropic 方言（Claude Code、Anthropic SDK） |
-| `POST /v1/messages/count_tokens` | 转发；若候选全是 OpenAI 方言则本地估算 |
-| `POST /v1/chat/completions` `/v1/completions` `/v1/embeddings` `/v1/responses` | OpenAI 方言 |
-| `GET /v1/models` | 按入口方言返回可选的模型清单（已去重，见「模型收口」）|
+| `POST /v1/messages` | Anthropic 协议（Claude Code、Anthropic SDK） |
+| `POST /v1/messages/count_tokens` | 转发；若候选全是 OpenAI 协议则本地估算 |
+| `POST /v1/chat/completions` `/v1/completions` `/v1/embeddings` `/v1/responses` | OpenAI 协议 |
+| `GET /v1/models` | 按入口协议返回可选的模型清单（已去重，见「模型收口」）|
 | `GET /` `/ui` `/panel` | Web 管理面板（外壳不鉴权，数据接口走 `/api/*` 鉴权） |
 | `GET/POST/PATCH/DELETE /api/*` | 面板用的管理 API（含 `PATCH /api/keys/:name` 改白名单），与网关同一套鉴权 |
 | `GET /health` | 无需鉴权，只返回计数（供监控用） |
@@ -431,7 +432,10 @@ juhe models           # 客户端实际能选到的模型名（已去重）
   "providers": [
     {
       "id": "relay-a",
-      "type": "openai",                // 上游方言：openai | anthropic
+      "type": "openai",                // 上游协议标识：openai | anthropic | responses
+                                       //   openai    = Chat Completions API
+                                       //   anthropic = Messages API
+                                       //   responses = Responses API
       "baseUrl": "https://relay-a.example.com/v1",
       "apiKey": "${RELAY_A_KEY}",
       "headers": { "X-Channel": "vip" },
@@ -491,8 +495,8 @@ src/
   router.ts                   别名解析 + 加权选择 + 故障转移 + 上游错误分类
   adapters/
     index.ts                  按入口路径选 adapter
-    anthropic.ts              入口 anthropic 方言
-    openai.ts                 入口 openai 方言
+    anthropic.ts              入口 anthropic 协议
+    openai.ts                 入口 openai 协议
     shared.ts                 请求头组装、错误体构造、SSE 合成兜底
   convert/
     anthropic-openai.ts       双向协议转换（含流式事件序列与 tool_calls 增量聚合）
@@ -516,7 +520,7 @@ assets/icon.png               项目图标（512px）
 assets/social-preview.png     仓库 Social preview（1280x640）
 ```
 
-Adapter 的选择依据是**入口路径**（它负责产出入口方言的输出），
+Adapter 的选择依据是**入口路径**（它负责产出入口协议的输出），
 内部再按 `provider.type` 决定是否转换 —— 所以同协议时 `wrap()` 直接返回原响应，
 天然拿到字节透传。
 
@@ -528,7 +532,7 @@ Adapter 的选择依据是**入口路径**（它负责产出入口方言的输�
 node --test test/*.test.ts
 ```
 
-`test/admin.test.ts` 覆盖面板后端，其中有一条回归用例专门盯住「方言只认路径、不认请求头」——
+`test/admin.test.ts` 覆盖面板后端，其中有一条回归用例专门盯住「协议只认路径、不认请求头」——
 用 `x-api-key` 认证的 OpenAI 客户端曾经被误判成 Anthropic 入口。
 
 `test/redact.test.ts` 用 mock 上游主动回显密钥，逐一验证四个出口都堵住了。

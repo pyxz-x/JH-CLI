@@ -2,7 +2,7 @@
   "name": "juhe",
   "version": "0.1.0",
   "private": true,
-  "description": "聚盒 (juhe) - 多上游 LLM API 聚合网关。一个端口，同时说 OpenAI 与 Anthropic 两种方言。",
+  "description": "聚盒 (juhe) - 多上游 LLM API 聚合网关。一个端口，同时说 OpenAI 与 Anthropic 两种协议。",
   "type": "module",
   "bin": {
     "juhe": "./bin/juhe.mjs"

@@ -1,7 +1,7 @@
 /**
- * 聚盒 (juhe) — 入口为 OpenAI 方言的 adapter。
+ * 聚盒 (juhe) — 入口为 OpenAI 协议的 adapter。
  *
- * 注意选择逻辑：adapter 是**按入口路径**选的（它负责产出入口方言的输出），
+ * 注意选择逻辑：adapter 是**按入口路径**选的（它负责产出入口协议的输出），
  * 内部再看 `provider.type` 决定要不要转换。同协议时 wrap 直接返回原响应，
  * 从而让响应体逐字节透传。
  */
@@ -45,8 +45,8 @@ function isRec(v: unknown): v is Rec {
 /**
  * 上游能否把字节原样喂回去。
  *
- * 除了「方言相同」，还有一个特例：客户端本来就是 Responses 请求
- * （入口路径 /v1/responses），而上游是 responses 方言 —— 这时也是直通，
+ * 除了「协议相同」，还有一个特例：客户端本来就是 Responses 请求
+ * （入口路径 /v1/responses），而上游是 responses 协议 —— 这时也是直通，
  * 千万别再转一次。
  */
 function isPassthrough(providerType: string, protocol: string, path: string): boolean {
@@ -70,12 +70,12 @@ export const openaiAdapter: Adapter = {
 
   build(rawCtx: BuildContext): BuiltRequest {
     // 站级 type 只是默认值；同一台站可能对 A 模型开 chat、对 B 模型只开 responses。
-    // 这里把 provider 换成一个「方言已按模型解析」的视图，下面的逻辑就不用关心来源。
+    // 这里把 provider 换成一个「协议已按模型解析」的视图，下面的逻辑就不用关心来源。
     const ctx: BuildContext = { ...rawCtx, provider: withDialect(rawCtx.provider, rawCtx.model) };
     if (ctx.provider.type === 'anthropic') {
       if (ctx.path !== '/v1/chat/completions') {
         throw new Error(
-          `上游 ${ctx.provider.id} 是 anthropic 方言，无法承接 ${ctx.path}（没有对应端点）`,
+          `上游 ${ctx.provider.id} 是 anthropic 协议，无法承接 ${ctx.path}（没有对应端点）`,
         );
       }
       const body = openAIToAnthropicRequest(ctx.body);
@@ -102,7 +102,7 @@ export const openaiAdapter: Adapter = {
       }
       if (ctx.path !== '/v1/chat/completions') {
         throw new Error(
-          `上游 ${ctx.provider.id} 是 responses 方言，无法承接 ${ctx.path}（没有对应端点）`,
+          `上游 ${ctx.provider.id} 是 responses 协议，无法承接 ${ctx.path}（没有对应端点）`,
         );
       }
       const body = chatToResponsesRequest(ctx.body);

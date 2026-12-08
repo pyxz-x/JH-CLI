@@ -1,7 +1,7 @@
 /**
  * 聚盒 (juhe) — 可编程的假 LLM 上游。
  *
- * 一个零依赖的 HTTP 服务器，同时说 OpenAI 与 Anthropic 两种方言，
+ * 一个零依赖的 HTTP 服务器，同时说 OpenAI 与 Anthropic 两种协议，
  * 支持 SSE 流式，并能按「模型名里包含的标记」注入真实世界故障。
  *
  * 既可以作为测试 fixture 被 import：
@@ -301,7 +301,7 @@ function startSse(res) {
 }
 
 /* ------------------------------------------------------------------ *
- * OpenAI 方言
+ * OpenAI 协议
  * ------------------------------------------------------------------ */
 
 function openaiResponse(model, body, tool) {
@@ -446,7 +446,7 @@ function openaiStream(req, res, model, body, tool, badstream) {
 }
 
 /* ------------------------------------------------------------------ *
- * Anthropic 方言
+ * Anthropic 协议
  * ------------------------------------------------------------------ */
 
 function responsesResponse(model, body, tool) {
