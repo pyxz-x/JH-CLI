@@ -139,6 +139,20 @@ test('三级文本必须真的分得开，而不是三个几乎一样的灰', ()
   assert.ok(d2 >= 1.1, `fg-dim 与 fg-faint 只差 ${d2.toFixed(2)}:1，层级看不出来`);
 });
 
+test('主页头部：有产品图标、不显示监听地址（地址栏已经有了）', () => {
+  assert.match(HTML, /<span class="brand">\s*<img class="logo"/, '品牌名前应有产品图标');
+  assert.match(
+    HTML,
+    /class="logo"[^>]*src="\/icon\.png"/,
+    '图标要走同源相对路径（网关自己提供，零外部资源）',
+  );
+  // 监听地址常驻在头部是冗余信息：浏览器地址栏里就是它，用户还天天看着
+  assert.ok(!/id="addr"/.test(HTML), '头部不该再有监听地址元素');
+  assert.ok(!/\$\('#addr'\)/.test(HTML), '不该再往 addr 里写东西');
+  // 但「未鉴权」这个真需要常驻的安全状态必须留着
+  assert.match(HTML, /id="authwarn"/, '未鉴权告警不能一起删掉');
+});
+
 test('「显示多少条」必须是真下拉，不能是点一次换一次的按钮', () => {
   // 带 ▾ 却靠点击轮换，是在骗用户 —— 看起来是下拉，点了却只是切到下一档。
   const log = /if \(TAB === 'log'\) renderLogs/.test(HTML) ? HTML : HTML;

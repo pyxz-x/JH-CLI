@@ -167,7 +167,12 @@ test('面板外壳内不得有任何外部资源引用（离线可用）', () =>
     !/<link[^>]*\shref=["']?(https?:)?\/\//i.test(html),
     '不得引用外部样式（同源相对路径的图标链接是允许的）',
   );
-  assert.ok(!/<img[^>]*\ssrc=/i.test(html), '不得引用外部图片');
+  // 同源相对路径的图片是允许的（这就是「零外部资源」该有的样子）——
+  // 只禁绝对 URL / 协议相对 URL。
+  assert.ok(
+    !/<img[^>]*\ssrc=["']?(https?:)?\/\//i.test(html),
+    '不得引用外部图片',
+  );
   assert.ok(!/@import\s+(url\(|['"])?\s*https?:/i.test(html), '不得用 @import 引入外部样式');
 
   const outbound = html.match(/(fetch|WebSocket)\s*\(\s*['"`]https?:[^'"`]*/gi);

@@ -91,9 +91,8 @@ a:hover{text-decoration:underline}
 header{position:sticky;top:0;z-index:20;background:var(--bg-overlay);backdrop-filter:blur(10px);
   border-bottom:1px solid var(--border);padding:9px var(--s4);display:flex;align-items:center;
   gap:var(--s3);flex-wrap:wrap}
-.brand{font-weight:650;letter-spacing:.03em;font-size:15px;display:flex;align-items:center;gap:7px}
-.addr{font-family:var(--mono);font-size:12px;color:var(--fg-dim);
-  background:var(--surface-2);border:1px solid var(--border);border-radius:99px;padding:2px 10px}
+.brand{font-weight:650;letter-spacing:.03em;font-size:15px;display:flex;align-items:center;gap:9px}
+.brand .logo{display:block;border-radius:6px;object-fit:contain}
 .metrics{display:flex;gap:var(--s3);font-size:12px;color:var(--fg-dim);flex-wrap:wrap;align-items:center}
 .metrics b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums}
 .spacer{flex:1}
@@ -312,8 +311,7 @@ details .body{display:grid;gap:11px;padding-top:11px}
 <!-- 主界面 -->
 <div id="app" hidden>
   <header>
-    <span class="brand">聚盒</span>
-    <span class="addr" id="addr"></span>
+    <span class="brand"><img class="logo" src="/icon.png" alt="" width="22" height="22">聚盒</span>
     <span id="authwarn"></span>
     <span class="spacer"></span>
     <button class="btn icon" id="btn-refresh" title="刷新" aria-label="刷新"><svg class="i"><use href="#i-refresh"></use></svg></button>
@@ -593,9 +591,9 @@ const short = (u) => { const s = Math.floor(u / 1000); if (s < 60) return s + 's
 
 function render() {
   if (!S) return;
-  $('#addr').textContent = (S.listenHost ?? S.host) + ':' + (S.listenPort ?? S.port);
-  // 头部只放「状态」，不放「指标」：常驻的请求数/token 在还没跑量的实例上只会显示 0 和 —，
-  // 是纯噪音。用量在「日志」页签里按需看。
+  // 头部只放「状态」，不放「指标」也不放监听地址：
+  // 地址是浏览器已经知道的信息（就在地址栏里），常驻显示纯属噪音。
+  // 真要看换个端口/主机，去「设置」。
   $('#authwarn').innerHTML =
     S.auth === 'none' ? '<span class="badge err">' + icon('warn') + '未鉴权</span>' : '';
   $('#tabs').innerHTML = TABS.map(([k, label, ic]) =>
