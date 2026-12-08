@@ -61,8 +61,10 @@ const PAIRS: Array<[string, string, string]> = [
   ['warn', 'warn-bg', '警告徽章 / 提示条'],
   ['err', 'err-bg', '错误徽章 / 提示条'],
   ['info', 'info-bg', '信息徽章'],
-  ['accent-on', 'accent', '主按钮文字'],
-  ['accent-on', 'accent-hover', '主按钮悬停文字'],
+  // 主按钮：深实色底 + 纯白字。这里必须用 accent-solid 而不是 accent ——
+  // 一个颜色无法同时满足「白字压在上面 ≥4.5」与「深底上作文字 ≥4.5」。
+  ['on-solid', 'accent-solid', '主按钮文字'],
+  ['on-solid', 'accent-solid-hover', '主按钮悬停文字'],
   ['err-fg', 'err-bg', '错误 toast 正文'],
   ['warn-fg', 'warn-bg', '警告 toast 正文'],
   ['fg', 'surface-4', '悬停行文字'],
@@ -92,6 +94,29 @@ test('面板配色：所有文字与其可能落到的底色都达到 WCAG AA 4.
   assert.equal(fails.length, 0, `对比度不达标：\n  ${fails.join('\n  ')}`);
 });
 
+test('主按钮是深实色底 + 纯白字（一个颜色扛不了两种角色）', () => {
+  // 用户反馈「按钮里的字看不清，也应该变白」。根因不是字色选错，
+  // 而是按钮底色本身太亮（--accent 作底色只有 3.84:1，只能配深字）。
+  // 正确解法是给按钮一个更深的实色，字才能是纯白。
+  assert.equal(
+    T['on-solid']?.toLowerCase(),
+    '#ffffff',
+    `主按钮文字必须是纯白，当前是 ${T['on-solid']}`,
+  );
+  const solid = contrast(T['on-solid'] as string, T['accent-solid'] as string);
+  assert.ok(solid >= 4.5, `白字压在 accent-solid 上只有 ${solid.toFixed(2)}:1`);
+  const hover = contrast(T['on-solid'] as string, T['accent-solid-hover'] as string);
+  assert.ok(hover >= 4.5, `白字压在悬停色上只有 ${hover.toFixed(2)}:1`);
+
+  // 但 accent 仍要够亮，才能当链接/强调文字用在深底上
+  for (const bg of SURFACES) {
+    const r = contrast(T['accent'] as string, T[bg] as string);
+    assert.ok(r >= 4.5, `--accent 当文字用在 --${bg} 上只有 ${r.toFixed(2)}:1`);
+  }
+  // 两者必须真的不同色，否则又回到「一色两用」的矛盾
+  assert.notEqual(T['accent'], T['accent-solid'], 'accent 与 accent-solid 不能是同一个颜色');
+});
+
 test('可交互构件的边界达到 WCAG 1.4.11 要求的 3:1', () => {
   // 按钮/输入框的填充与页面底色差得很小（深色主题的常态），
   // 所以「这是一个可点的东西」这件事必须由边框承担，边框就得够清楚。
@@ -112,6 +137,36 @@ test('三级文本必须真的分得开，而不是三个几乎一样的灰', ()
   const d2 = contrast(T['fg-dim'] as string, T['fg-faint'] as string);
   assert.ok(d1 >= 1.5, `fg 与 fg-dim 只差 ${d1.toFixed(2)}:1，层级看不出来`);
   assert.ok(d2 >= 1.1, `fg-dim 与 fg-faint 只差 ${d2.toFixed(2)}:1，层级看不出来`);
+});
+
+test('所有自绘控件必须显式声明前景色 —— 否则会落回浏览器默认的黑字', () => {
+  // 实测抓到的真 bug：button.btn 只设了 background 与 border，没设 color。
+  // 浏览器 UA 默认 color 是黑，于是深灰底上是纯黑字 —— 实测只有 1.54:1。
+  // 这类问题在深色主题下极常见，且不写 CSS 就发现不了（看似"没设置=继承"，
+  // 但对 button 这类替换元素并不成立）。
+  const style = /<style>([\s\S]*?)<\/style>/.exec(HTML)?.[1] ?? '';
+  const rules = style.split('}').map((r) => r.trim()).filter(Boolean);
+  const targets = ['button', 'input', 'select', 'textarea'];
+  const missing: string[] = [];
+
+  for (const rule of rules) {
+    const [sel, body] = rule.split('{');
+    if (!body) continue;
+    const selectors = sel.split(',').map((x) => x.trim());
+    // 只看「自己给了背景色」的规则：那意味着它不沿用父级底色，必须自带前景色
+    if (!/background(-color)?\s*:/.test(body)) continue;
+    if (/color\s*:/.test(body)) continue;
+    for (const s2 of selectors) {
+      if (targets.some((t) => s2 === t || s2.startsWith(t + '.') || s2.startsWith(t + ':'))) {
+        missing.push(`${s2 || '(空选择器)'}`);
+      }
+    }
+  }
+  assert.equal(
+    missing.length,
+    0,
+    `这些控件自己设了背景色却没设前景色，深色主题下会落回黑字：\n  ${missing.join('\n  ')}`,
+  );
 });
 
 test('配色一律走 token，规则里不许再出现绕过 token 的硬编码颜色', () => {

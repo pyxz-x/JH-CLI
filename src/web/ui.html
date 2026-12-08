@@ -29,9 +29,15 @@
   --fg-dim:#a9b3c5;
   --fg-faint:#8f99ab;
 
+  /* 一个颜色不可能同时满足「白字压在上面 ≥4.5」和「在深底上作文字 ≥4.5」——
+     前者要求够暗、后者要求够亮。所以拆两个：
+       --accent        作链接与强调文字（亮，深底上 7.8:1）
+       --accent-solid  作按钮实色底，配纯白字（5.17:1） */
   --accent:#6aa8ff;
+  --accent-solid:#2563eb;
+  --accent-solid-hover:#1d4ed8;
   --accent-soft:#1d2c47;
-  --accent-on:#0a1424;
+  --on-solid:#ffffff;
 
   --ok:#4ac763;   --ok-bg:#0f2c1a;   --ok-line:#2b7a45;
   --warn:#e0ae2b; --warn-bg:#2e2611; --warn-line:#77621f;
@@ -42,7 +48,6 @@
      也从来没被测过对比度。全部收进 token。 */
   --surface-4:#2d3746;      /* 悬停填充 */
   --border-hover:#6d7f9e;
-  --accent-hover:#82b7ff;
   --bg-overlay:rgba(13,17,23,.88);
   --err-fg:#ffd0cc;
   --warn-fg:#f5dfa5;
@@ -106,23 +111,23 @@ main{padding:var(--s4) var(--s4) 72px}
 .view.on{display:block}
 
 /* ---------- 控件 ---------- */
-button.btn{background:var(--surface-3);border:1px solid var(--border-strong);border-radius:var(--r-sm);
+button.btn{background:var(--surface-3);border:1px solid var(--border-strong);color:var(--fg);border-radius:var(--r-sm);
   padding:5px 11px;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;gap:6px;
   font-size:13px;transition:background .12s,border-color .12s}
 button.btn:hover{background:var(--surface-4);border-color:var(--border-hover)}
 button.btn:active{transform:translateY(.5px)}
 button.btn:disabled{opacity:.45;cursor:not-allowed;transform:none}
-button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-on);font-weight:600}
-button.primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
-button.danger{border-color:var(--err-line);color:var(--err)}
-button.danger:hover{background:var(--err-bg)}
+button.primary{background:var(--accent-solid);border-color:var(--accent-solid);color:var(--on-solid);font-weight:600}
+button.primary:hover{background:var(--accent-solid-hover);border-color:var(--accent-solid-hover)}
+button.danger{background:transparent;border-color:var(--err-line);color:var(--err)}
+button.danger:hover{background:var(--err);border-color:var(--err);color:var(--on-solid)}
 button.icon{padding:5px 7px}
 button.link{background:none;border:0;padding:2px 5px;color:var(--fg-dim);cursor:pointer;
   border-radius:var(--r-xs);display:inline-flex;align-items:center;gap:5px;font-size:13px}
 button.link:hover{color:var(--fg);background:var(--surface-3);text-decoration:none}
 button.link.danger:hover{color:var(--err);background:var(--err-bg)}
 
-input,select,textarea{background:var(--bg);border:1px solid var(--border-strong);border-radius:var(--r-sm);
+input,select,textarea{background:var(--bg);border:1px solid var(--border-strong);color:var(--fg);border-radius:var(--r-sm);
   padding:6px 9px;width:100%;color:var(--fg);transition:border-color .12s,box-shadow .12s}
 select{cursor:pointer}
 input:hover,select:hover,textarea:hover{border-color:var(--border-hover)}
