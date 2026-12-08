@@ -139,6 +139,25 @@ test('三级文本必须真的分得开，而不是三个几乎一样的灰', ()
   assert.ok(d2 >= 1.1, `fg-dim 与 fg-faint 只差 ${d2.toFixed(2)}:1，层级看不出来`);
 });
 
+test('「显示多少条」必须是真下拉，不能是点一次换一次的按钮', () => {
+  // 带 ▾ 却靠点击轮换，是在骗用户 —— 看起来是下拉，点了却只是切到下一档。
+  const log = /if \(TAB === 'log'\) renderLogs/.test(HTML) ? HTML : HTML;
+  assert.ok(
+    /data-act="logn"/.test(log),
+    '日志条数必须是 <select data-act="logn">，而不是一个点击轮换的按钮',
+  );
+  assert.ok(!/data-act="logmore"/.test(log), '旧的轮换按钮不该还在');
+  assert.ok(/addEventListener\('change'/.test(log), '下拉要用 change 事件，不是 click');
+  // 档位要给出可选项，而不是只有两档来回切。
+  // 档位抽成了 LOG_SIZES 常量，面板与测试读同一份 —— 不会出现两处各写一遍。
+  const sizes = /const LOG_SIZES = \[([^\]]+)\]/.exec(log);
+  assert.ok(sizes, '找不到 LOG_SIZES 档位常量');
+  const opts = sizes[1]!.split(',').map((x) => Number(x.trim()));
+  assert.ok(opts.length >= 3, `档位太少：${opts.join(', ')}`);
+  assert.deepEqual(opts, [...opts].sort((x, y) => x - y), '档位应按数值升序');
+  assert.ok(/LOG_SIZES\.map/.test(log), '下拉选项必须从 LOG_SIZES 生成');
+});
+
 test('所有自绘控件必须显式声明前景色 —— 否则会落回浏览器默认的黑字', () => {
   // 实测抓到的真 bug：button.btn 只设了 background 与 border，没设 color。
   // 浏览器 UA 默认 color 是黑，于是深灰底上是纯黑字 —— 实测只有 1.54:1。

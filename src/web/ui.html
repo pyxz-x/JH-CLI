@@ -147,6 +147,8 @@ input[type=checkbox]{width:auto;accent-color:var(--accent);cursor:pointer}
 /* ---------- 表格 ---------- */
 .toolbar{display:flex;gap:var(--s2);align-items:center;margin-bottom:var(--s3);flex-wrap:wrap}
 .toolbar .spacer{flex:1}
+.inline-select{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:var(--fg-dim)}
+.inline-select select{width:auto;padding:4px 8px;font-size:13px}
 .scroll{overflow-x:auto;border:1px solid var(--border);border-radius:var(--r);background:var(--surface);
   box-shadow:var(--shadow)}
 table{border-collapse:separate;border-spacing:0;width:100%;min-width:760px}
@@ -846,7 +848,9 @@ function renderKeys(banners) {
 let LOGS = null;          // null = 尚未加载
 let LOGS_LOADING = false;
 let LOGS_ONLY_ERR = false;
-let LOGS_N = 100;
+/** 日志页的条数档位。抽成常量：面板与测试都从这里读，避免两处各写一遍。 */
+const LOG_SIZES = [100, 200, 500, 1000];
+let LOGS_N = LOG_SIZES[0];
 
 async function loadLogs() {
   if (LOGS_LOADING) return;
@@ -923,7 +927,10 @@ function renderLogs(banners) {
     + '<button class="btn" data-act="logrefresh">' + icon('refresh') + '刷新</button>'
     + '<button class="btn" data-act="logerr">'
       + (LOGS_ONLY_ERR ? icon('check') + '只看失败' : '只看失败') + '</button>'
-    + '<button class="btn" data-act="logmore">' + LOGS_N + ' 条 ▾</button>'
+    + '<label class="inline-select"><span>显示</span><select data-act="logn">'
+      + LOG_SIZES.map((n) =>
+          '<option value="' + n + '"' + (n === LOGS_N ? ' selected' : '') + '>' + n + ' 条</option>').join('')
+      + '</select></label>'
     + '<span class="hint">最近 ' + all.length + ' 条 · 失败 ' + failed + ' 条'
       + (totalsIn || totalsOut ? ' · 输入 ' + fmt(totalsIn) + ' / 输出 ' + fmt(totalsOut) : '')
       + '</span>'
@@ -1219,6 +1226,15 @@ function openSettings() {
 
 /* ---------------- 动作分发 ---------------- */
 
+// 下拉用 change，点击只在 select 上会先触发一次 click —— 分开处理
+document.addEventListener('change', (ev) => {
+  const n = ev.target.closest('[data-act=logn]');
+  if (!n) return;
+  LOGS_N = Number(n.value) || 100;
+  LOGS = null;
+  render();
+});
+
 document.addEventListener('click', async (ev) => {
   const tab = ev.target.closest('[data-tab]');
   if (tab) {
@@ -1355,11 +1371,7 @@ document.addEventListener('click', async (ev) => {
     }
     if (act === 'logrefresh') { LOGS = null; return render(); }
     if (act === 'logerr') { LOGS_ONLY_ERR = !LOGS_ONLY_ERR; return render(); }
-    if (act === 'logmore') {
-      LOGS_N = LOGS_N >= 500 ? 100 : 500;
-      LOGS = null;
-      return render();
-    }
+
     if (act === 'aggr') {
       const model = el.dataset.model;
       const hit = modelIndex().find((x) => x.model === model);
