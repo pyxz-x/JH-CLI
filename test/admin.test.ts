@@ -639,6 +639,149 @@ test('POST /api/probe 可探测「还没保存」的上游（填完地址就能�
   }
 });
 
+test('/v1/models 去重：同名模型挂在多个上游时只列一次，并带出全部来源', async () => {
+  const h = await bringUp();
+  try {
+    for (const id of ['a', 'b', 'c']) {
+      await h.call('POST', '/api/providers', {
+        id,
+        type: 'openai',
+        baseUrl: `https://${id}.example.com/v1`,
+        models: ['shared-model', `${id}-only`],
+      });
+    }
+
+    // 用 Authorization: Bearer —— 请求头只用来看方言，路径定不下时才生效
+    const res = await fetch(`${h.base}/v1/models`, {
+      headers: { authorization: `Bearer ${KEY}` },
+    });
+    const body = await res.json();
+    const ids = body.data.map((m) => m.id);
+
+    assert.ok(!ids.includes('shared-model') === false, 'shared-model 应当出现');
+    assert.equal(
+      ids.filter((m) => m === 'shared-model').length,
+      1,
+      `同名模型必须只列一次，实际 ${ids.filter((m) => m === 'shared').length} 次：${ids.join(',')}`,
+    );
+    const shared = body.data.find((m) => m.id === 'shared-model');
+    assert.equal(shared.kind, 'model');
+    assert.deepEqual(shared.owners, ['a', 'b', 'c'], '应带出全部来源，客户端才知道这个模型有几个站撑着');
+    assert.equal(shared.owned_by, 'a,b,c');
+    assert.equal(body.data.find((m) => m.id === 'a-only').owned_by, 'a');
+  } finally {
+    await h.close();
+  }
+});
+
+test('/v1/models：别名与上游模型同名时只列一次，并以别名形态出现', async () => {
+  const h = await bringUp();
+  try {
+    await h.call('POST', '/api/providers', {
+      id: 'a',
+      type: 'openai',
+      baseUrl: 'https://a.example.com/v1',
+      models: ['shared-model'],
+    });
+    // 别名与声明的模型同名 —— 请求会走别名，列表也必须只留一条别名
+    await h.call('PUT', '/api/routes', {
+      alias: 'shared-model',
+      targets: [{ provider: 'a', model: 'shared-model' }],
+    });
+
+    const res = await fetch(`${h.base}/v1/models`, {
+      headers: { authorization: `Bearer ${KEY}` },
+    });
+    const body = await res.json();
+    assert.equal(body.data.filter((m) => m.id === 'shared-model').length, 1);
+    const hit = body.data.find((m) => m.id === 'shared-model');
+    assert.equal(hit.kind, 'alias', '同名时应以别名形态出现（请求走别名）');
+    assert.equal(hit.owned_by, 'juhe');
+  } finally {
+    await h.close();
+  }
+});
+
+test('PATCH /api/keys：改白名单与启停，但密钥值不变', async () => {
+  const h = await bringUp();
+  try {
+    const before = readConfig().keys[0].key;
+
+    const patched = await h.call('PATCH', '/api/keys/admin', {
+      allow: ['sonnet', 'gpt-*'],
+      note: '只在公司网络用',
+    });
+    assert.equal(patched.status, 200, patched.text);
+
+    const cfg = readConfig();
+    // 这是这个接口存在的全部理由：轮换权限不能把密钥本身换掉，
+    // 否则所有已经配好它的客户端会一起断，得挨个重配。
+    assert.equal(cfg.keys[0].key, before, '密钥值不得改变');
+    assert.deepEqual(cfg.keys[0].allow, ['sonnet', 'gpt-*']);
+    assert.equal(cfg.keys[0].note, '只在公司网络用');
+
+    assert.equal((await h.call('PATCH', '/api/keys/ghost', { allow: [] })).status, 404);
+
+    // 清空 = 放行全部
+    await h.call('PATCH', '/api/keys/admin', { allow: [] });
+    assert.equal(readConfig().keys[0].allow, undefined, '空数组应清空白名单');
+    assert.equal(readConfig().keys[0].key, before);
+
+    // 停用最后一把密钥：只监听本机时自动切回 none（不能把自己锁在门外）
+    const off = await h.call('PATCH', '/api/keys/admin', { disabled: true });
+    assert.equal(off.status, 200, off.text);
+    assert.match(off.json.warnings.join(' '), /最后一把/);
+    assert.equal(readConfig().keys[0].disabled, true);
+    assert.equal(readConfig().auth, 'none');
+    // 切回 none 之后这把停用的钥匙自然也不再有意义，但请求应能匿名通过
+    assert.equal((await h.call('GET', '/api/state')).status, 200);
+  } finally {
+    await h.close();
+  }
+});
+
+test('PATCH /api/keys：对局域网开放时，不允许停用最后一把密钥', async () => {
+  const h = await bringUp({ host: '0.0.0.0' });
+  try {
+    const off = await h.call('PATCH', '/api/keys/admin', { disabled: true });
+    assert.equal(off.status, 409, off.text);
+    assert.match(off.json.errors.join(' '), /最后一把/);
+    const cfg = readConfig();
+    assert.equal(cfg.keys[0].disabled, undefined, '拒绝时不得改动配置');
+    assert.equal(cfg.auth, 'key');
+  } finally {
+    await h.close();
+  }
+});
+
+test('路由候选保留各自的上游（不能被统一写成第一个上游）', async () => {
+  const h = await bringUp();
+  try {
+    for (const id of ['a', 'b', 'c']) {
+      await h.call('POST', '/api/providers', { id, type: 'openai', baseUrl: `https://${id}/v1` });
+    }
+    await h.call('PUT', '/api/routes', {
+      alias: 'agg',
+      targets: [
+        { provider: 'a', model: 'm', weight: 3 },
+        { provider: 'b', model: 'm' },
+        { provider: 'c', model: 'm' },
+      ],
+    });
+    const st = await h.state;
+    const r = st.json.routes.find((x) => x.alias === 'agg');
+    assert.deepEqual(r.targets.map((t) => t.provider), ['a', 'b', 'c'], '每个候选必须保留自己的上游');
+
+    // 面板生成候选行的代码也必须标出 selected，否则编辑已有路由时
+    // 每个下拉都会默认成第一个上游，一保存就把整条路由写坏。
+    const html = readFileSync(join(import.meta.dirname, '../src/web/ui.html'), 'utf8');
+    assert.match(html, /providerOptions\(providers,/, '候选下拉必须按选中项生成选项');
+    assert.match(html, /selected'|\bselected\b/, '必须输出 select 的 selected 标记');
+  } finally {
+    await h.close();
+  }
+});
+
 /* ------------------------------------------------------------------ *
  * 端到端：面板改完，网关立刻按新配置服务
  * ------------------------------------------------------------------ */

@@ -29,6 +29,7 @@ import {
   removeKeyByName,
   removeProvider,
   removeRoute,
+  replaceKey,
   replaceProvider,
   resolvedProvider,
   setKey,
@@ -652,6 +653,62 @@ function handleKeys(
     if (cfg.auth === 'none') warnings.push("已自动把鉴权模式从 'none' 切到 'key'。");
     // 完整密钥只在这一次响应里出现
     return jsonResponse({ ok: true, errors: [], warnings, key: gatewayKey.key });
+  }
+
+  if (method === 'PATCH') {
+    if (!name) return fail('缺少密钥名');
+    const existing = cfg.keys.find((k) => k.name === name);
+    if (!existing) return notFound(`没有找到密钥: ${name}`);
+    if (!body) return fail('请求体必须是 JSON 对象');
+
+    const errors: string[] = [];
+    // 注意：**密钥值本身不可改**。改白名单不该把密钥换掉，
+    // 否则已经配好这个 key 的客户端会全部断掉，得挨个重配。
+    const next: GatewayKey = { ...existing };
+
+    if ('allow' in body) {
+      const raw = body.allow;
+      if (raw === null || raw === '' || (Array.isArray(raw) && raw.length === 0)) {
+        delete next.allow; // 清空 = 放行全部
+      } else {
+        const list = takeStringList(body, 'allow', errors);
+        if (errors.length > 0) return fail(...errors);
+        next.allow = list ?? [];
+      }
+    }
+    if ('disabled' in body) {
+      const d = takeBool(body, 'disabled', errors, existing.disabled);
+      if (d === undefined) delete next.disabled;
+      else next.disabled = d;
+    }
+    if ('note' in body) {
+      const n = takeString(body, 'note', errors);
+      if (n) next.note = n;
+      else delete next.note;
+    }
+    if (errors.length > 0) return fail(...errors);
+
+    // 停用最后一把握匙 ≈ 删掉它：要么把自己锁在门外、要么让端口裸奔。
+    // 与 DELETE 走完全同一套判断，避免两个入口行为不一致。
+    let auth: Config['auth'] = cfg.auth;
+    const extra: string[] = [];
+    if (next.disabled === true && auth === 'key') {
+      const othersActive = cfg.keys.filter((k) => !k.disabled && k.name !== name).length;
+      if (othersActive === 0) {
+        if (!isLoopbackHost(cfg.host)) {
+          return conflict(
+            `这是最后一把启用的密钥，而 ${cfg.host} 对局域网开放 —— 停用它会让所有请求被拒绝。` +
+              '先新建一把再停这把；若确认不要鉴权，请先把 host 改回 127.0.0.1。',
+          );
+        }
+        auth = 'none';
+        extra.push("已停用最后一把密钥，鉴权模式自动切回 'none'（当前只监听本机，不会对外暴露）。");
+      }
+    }
+
+    // 用 replaceKey —— 改白名单/启停不该触发 setKey 的「新建时顺手开鉴权」
+    const res = commit(api, { ...replaceKey(cfg, next), auth });
+    return toResponse(res, extra);
   }
 
   if (method === 'DELETE') {

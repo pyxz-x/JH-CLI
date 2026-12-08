@@ -307,11 +307,22 @@ export function removeRoute(cfg: Config, alias: string): Config {
  * 顺带把 auth 从 'none' 切到 'key' —— 新建密钥的人显然想用密钥，
  * 留 auth='none' 会让这把钥匙形同装饰。CLI 与 Web 共用这一条语义。
  */
-export function setKey(cfg: Config, key: GatewayKey): Config {
+export function replaceKey(cfg: Config, key: GatewayKey): Config {
   const keys = cfg.keys.some((k) => k.name === key.name)
     ? cfg.keys.map((k) => (k.name === key.name ? key : k))
     : [...cfg.keys, key];
-  return { ...cfg, keys, auth: cfg.auth === 'none' ? 'key' : cfg.auth };
+  return { ...cfg, keys };
+}
+
+/**
+ * 新建/替换密钥，并顺手把 auth 从 'none' 切到 'key'。
+ *
+ * 注意区分：**「新建时顺手开鉴权」是 setKey 的便利，不是通用规则。**
+ * 编辑已有密钥（比如停用、改白名单）必须走 replaceKey，否则会意外地把
+ * 已经切成 'none' 的鉴权又打开，或者反过来把该关的关不掉。
+ */
+export function setKey(cfg: Config, key: GatewayKey): Config {
+  return { ...replaceKey(cfg, key), auth: cfg.auth === 'none' ? 'key' : cfg.auth };
 }
 
 export function removeKeyByName(cfg: Config, name: string): Config {

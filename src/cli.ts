@@ -854,7 +854,11 @@ function cmdModels(args: string[]): number {
   }
   table(
     ['模型名（客户端填写）', '类型', '来源'],
-    models.map((m) => [bold(m.id), m.kind === 'alias' ? cyan('别名') : dim('直连'), m.owned_by]),
+    models.map((m) => [
+      bold(m.id),
+      m.kind === 'alias' ? cyan('别名') : dim('直连'),
+      m.owners.length > 0 ? m.owners.join(', ') : dim('路由'),
+    ]),
   );
   return 0;
 }

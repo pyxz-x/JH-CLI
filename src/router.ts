@@ -280,17 +280,42 @@ export async function dispatch(opts: DispatchOptions): Promise<DispatchOutcome> 
  * 诊断辅助
  * ------------------------------------------------------------------ */
 
-/** 汇总所有可被客户端请求的模型名（别名 + 显式声明的模型）。 */
-export function availableModels(cfg: Config): Array<{ id: string; owned_by: string; kind: string }> {
-  const out: Array<{ id: string; owned_by: string; kind: string }> = [];
+/**
+ * 汇总所有可被客户端请求的模型名。
+ *
+ * 这是「收口」的对外投影：客户端 `GET /v1/models` 看到的就是这份清单。
+ * 两条关键约束：
+ *  1. **按 id 去重**。同一个模型常常同时挂在好几个中转上，不去重客户端下拉里
+ *     就会出现多条一样的选项。
+ *  2. **别名优先占位**。若某个别名恰好与某个上游声明的模型同名，客户端请求会走
+ *     别名（resolveCandidates 先查路由），所以这里也只列一条并标成别名。
+ */
+export interface AvailableModel {
+  id: string;
+  kind: 'alias' | 'model';
+  /** 提供该模型的上游 id；别名不含上游（它背后是一整条路由）。 */
+  owners: string[];
+}
+
+export function availableModels(cfg: Config): AvailableModel[] {
+  const byId = new Map<string, AvailableModel>();
+
   for (const r of cfg.routes) {
-    out.push({ id: r.alias, owned_by: 'juhe', kind: 'alias' });
+    byId.set(r.alias, { id: r.alias, kind: 'alias', owners: [] });
   }
+
   for (const p of cfg.providers) {
     if (p.enabled === false) continue;
     for (const m of p.models ?? []) {
-      out.push({ id: m, owned_by: p.id, kind: 'model' });
+      const hit = byId.get(m);
+      if (hit) {
+        // 已被别名覆盖就保持别名形态；否则把上游归并进 owners
+        if (hit.kind === 'model' && !hit.owners.includes(p.id)) hit.owners.push(p.id);
+        continue;
+      }
+      byId.set(m, { id: m, kind: 'model', owners: [p.id] });
     }
   }
-  return out;
+
+  return [...byId.values()];
 }

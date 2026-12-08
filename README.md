@@ -127,7 +127,8 @@ juhe serve
 
 - 三个页签（上游 / 路由 / 密钥）+ 设置弹窗；请求量、成功率、故障转移数、token 用量在顶栏一行
 - 上游可逐行启停 / 编辑 / 复制 / 删除，不用进编辑器
-- 新建上游填完 Base URL 点「探测并填入」，直接拉取该站支持的模型列表
+- 新建上游填完 Base URL 点「拉取该站模型」，直接勾选该站支持的模型（拉不到也能手工敲）
+- 路由页有一键聚合：同名模型散在多个中转时，点一下就把它们全部挂成一个别名
 - 上游密钥永不回传：只显示脱敏串（`${ENV}` 占位符原样显示，它本来就不是秘密）。
   「复制」因此不带密钥并提示重填；编辑时留空 = 保持原值，清除有单独勾选框
 
@@ -188,6 +189,22 @@ sonnet → [ relay-a:claude-sonnet-4-20250514   weight 3 ]   ← 主池，加权
 
 ---
 
+## 模型收口
+
+网关对外只暴露一份模型清单（`GET /v1/models`），客户端的模型下拉直接读它。
+
+- **按 id 去重** —— 同一个模型挂在多个中转上只列一条，并把全部来源塞进 `owned_by`
+  （`"owned_by": "relay-a,relay-b,official"`）。客户端一眼看出这个模型背后有几个站撑着。
+- **别名优先** —— 别名与上游声明的模型同名时只列一条别名的形态，因为请求会走别名。
+- **每个 key 可限定模型** —— 密钥的 `allow` 支持 `*` 通配；不在名单里的模型直接 403。
+  改白名单走 `PATCH /api/keys/:name`，**密钥值本身不变** —— 轮换权限不该让已经在用的客户端全部断掉。
+
+一条典型的收口路径：三个中转都提供 `claude-sonnet-4` → 面板「路由」页点一下**建别名**，
+把三个站全挂上（可改名、可调权重、可标兜底）→ 客户端填网关地址与 key，
+模型下拉里就出现 `sonnet`，背后自动分摊与故障转移。
+
+---
+
 ## 命令参考
 
 ```
@@ -223,9 +240,9 @@ juhe config path|show
 | `POST /v1/messages` | Anthropic 方言（Claude Code、Anthropic SDK） |
 | `POST /v1/messages/count_tokens` | 转发；若候选全是 OpenAI 方言则本地估算 |
 | `POST /v1/chat/completions` `/v1/completions` `/v1/embeddings` `/v1/responses` | OpenAI 方言 |
-| `GET /v1/models` | 按入口方言返回别名与已声明模型 |
+| `GET /v1/models` | 按入口方言返回可选的模型清单（已去重，见「模型收口」）|
 | `GET /` `/ui` `/panel` | Web 管理面板（外壳不鉴权，数据接口走 `/api/*` 鉴权） |
-| `GET/POST/PATCH/DELETE /api/*` | 面板用的管理 API，与网关同一套鉴权 |
+| `GET/POST/PATCH/DELETE /api/*` | 面板用的管理 API（含 `PATCH /api/keys/:name` 改白名单），与网关同一套鉴权 |
 | `GET /health` | 无需鉴权，只返回计数（供监控用） |
 | `GET /stats` | 需要鉴权 —— 会带出按上游聚合的用量与 `lastError` |
 | `OPTIONS *` | CORS 预检 |

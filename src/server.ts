@@ -956,7 +956,10 @@ function modelsResponse(cfg: Config, protocol: WireProtocol, key: GatewayKey | '
       id: m.id,
       object: 'model',
       created: Math.floor(Date.now() / 1000),
-      owned_by: m.owned_by,
+      // 多个上游提供同一个模型时把他俩都列出来，客户端一眼看出这个模型有几个站撑着
+      owned_by: m.owners.length > 0 ? m.owners.join(',') : 'juhe',
+      owners: m.owners,
+      kind: m.kind,
     })),
   });
 }
