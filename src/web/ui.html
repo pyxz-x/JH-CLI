@@ -88,17 +88,18 @@ a:hover{text-decoration:underline}
 #login p{margin:0;color:var(--fg-dim);font-size:13px}
 
 /* ---------- 骨架 ---------- */
-header{position:sticky;top:0;z-index:20;background:var(--bg-overlay);backdrop-filter:blur(10px);
-  border-bottom:1px solid var(--border);padding:9px var(--s4);display:flex;align-items:center;
-  gap:var(--s3);flex-wrap:wrap}
-.brand{font-weight:650;letter-spacing:.03em;font-size:17px;display:flex;align-items:center;gap:10px}
-.brand .logo{display:block;border-radius:8px;object-fit:contain}
+/* 吸顶放在外层容器上，header 与 nav 就不必各自计算偏移量。
+   之前 nav 写死 top:47px —— 图标从 22 改到 40，那个数字立刻失效。 */
+.topbar{position:sticky;top:0;z-index:20;background:var(--bg-overlay);backdrop-filter:blur(10px);
+  border-bottom:1px solid var(--border)}
+header{padding:10px var(--s4);display:flex;align-items:center;gap:var(--s3);flex-wrap:wrap}
+.brand{font-weight:650;letter-spacing:.03em;font-size:19px;display:flex;align-items:center;gap:11px}
+.brand .logo{display:block;border-radius:10px;object-fit:contain}
 .metrics{display:flex;gap:var(--s3);font-size:12px;color:var(--fg-dim);flex-wrap:wrap;align-items:center}
 .metrics b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums}
 .spacer{flex:1}
 
-nav{display:flex;gap:2px;padding:0 var(--s4);border-bottom:1px solid var(--border);
-  position:sticky;top:47px;z-index:19;background:var(--bg)}
+nav{display:flex;gap:2px;padding:0 var(--s4);border-top:1px solid var(--border)}
 nav button{background:none;border:0;border-bottom:2px solid transparent;padding:10px 14px;
   color:var(--fg-dim);cursor:pointer;font-size:13.5px;display:flex;align-items:center;gap:7px}
 nav button:hover{color:var(--fg)}
@@ -310,8 +311,9 @@ details .body{display:grid;gap:11px;padding-top:11px}
 
 <!-- 主界面 -->
 <div id="app" hidden>
+  <div class="topbar">
   <header>
-    <span class="brand"><img class="logo" src="/icon.png" alt="" width="30" height="30">聚盒</span>
+    <span class="brand"><img class="logo" src="/icon.png" alt="" width="40" height="40">聚盒</span>
     <span id="authwarn"></span>
     <span class="spacer"></span>
     <button class="btn icon" id="btn-refresh" title="刷新" aria-label="刷新"><svg class="i"><use href="#i-refresh"></use></svg></button>
@@ -319,6 +321,7 @@ details .body{display:grid;gap:11px;padding-top:11px}
     <button class="btn icon" id="btn-logout" title="退出" aria-label="退出"><svg class="i"><use href="#i-exit"></use></svg></button>
   </header>
   <nav id="tabs"></nav>
+  </div>
   <main>
     <section class="view" data-view="provider"></section>
     <section class="view" data-view="route"></section>

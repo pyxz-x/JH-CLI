@@ -139,6 +139,27 @@ test('三级文本必须真的分得开，而不是三个几乎一样的灰', ()
   assert.ok(d2 >= 1.1, `fg-dim 与 fg-faint 只差 ${d2.toFixed(2)}:1，层级看不出来`);
 });
 
+test('吸顶不能依赖写死的高度 —— 图标尺寸一变就会错位', () => {
+  // 真实踩过：nav 原本写 top:47px 来吸在 header 下面，图标从 22px 改到 40px 后
+  // header 涨到 60px，那个 47 立刻失效，页签要么被盖住要么留缝。
+  // 正确做法是把 header 与 nav 包进同一个 sticky 容器，不必知道具体高度。
+  assert.match(HTML, /<div class="topbar">/, 'header 与 nav 应包在 .topbar 里');
+  const topbar = /\.topbar\{([^}]*)\}/.exec(HTML)?.[1] ?? '';
+  assert.match(topbar, /position\s*:\s*sticky/, '.topbar 才该承担吸顶');
+  assert.match(topbar, /top\s*:\s*0/, '.topbar 应吸到 top:0');
+
+  // header 与 nav 自己不该再有 sticky / top 偏移
+  const headerRule = /^header\{([^}]*)\}/m.exec(HTML)?.[1] ?? '';
+  assert.ok(!/position\s*:\s*sticky/.test(headerRule), 'header 不该自己 sticky');
+  const navRule = /^nav\{([^}]*)\}/m.exec(HTML)?.[1] ?? '';
+  assert.ok(!/position\s*:\s*sticky/.test(navRule), 'nav 不该自己 sticky');
+  // 注意要匹配「声明边界」：padding:0 … 里的 0 不是 top
+  assert.ok(
+    !/(^|;)\s*top\s*:\s*\d/.test(navRule),
+    'nav 不该有写死的 top 偏移',
+  );
+});
+
 test('主页头部：有产品图标、不显示监听地址（地址栏已经有了）', () => {
   assert.match(HTML, /<span class="brand">\s*<img class="logo"/, '品牌名前应有产品图标');
   assert.match(
