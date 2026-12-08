@@ -191,7 +191,8 @@ function printHelp(): void {
   out('  juhe doctor                              全池探活 + 延迟排名');
   out('  juhe models                              查看客户端可见的模型名');
   out('  juhe stats [--days 7]                    用量统计');
-  out('  juhe logs [-n 50] [-f]                   请求日志');
+  out('  juhe logs [-n 50] [-v] [-e] [-f]          请求日志');
+  out(dim('    -v 展开每个候选各自的失败原因；-e 只看失败的；-f 持续跟踪'));
   out();
   out(bold('网关密钥（局域网共用时必开）'));
   out('  juhe key new <名字> [--allow 别名1,别名2|*]');
@@ -952,7 +953,12 @@ function cmdStats(args: string[]): number {
 function cmdLogs(args: string[]): number {
   const { values } = parseArgs({
     args,
-    options: { n: { type: 'string', short: 'n' }, follow: { type: 'boolean', short: 'f' } },
+    options: {
+      n: { type: 'string', short: 'n' },
+      follow: { type: 'boolean', short: 'f' },
+      verbose: { type: 'boolean', short: 'v' },
+      errors: { type: 'boolean', short: 'e' },
+    },
     allowPositionals: true,
   });
   if (!existsSync(logDir())) {
@@ -968,8 +974,14 @@ function cmdLogs(args: string[]): number {
   }
   const current = join(logDir(), files[files.length - 1]!);
   const n = values.n ? Number(values.n) : 30;
-  const all = readFileSync(current, 'utf8').split('\n').filter((l) => l.trim());
-  for (const line of all.slice(-n)) printLogLine(line);
+  const verbose = values.verbose === true;
+  const onlyErrors = values.errors === true;
+  let all = readFileSync(current, 'utf8').split('\n').filter((l) => l.trim());
+  if (onlyErrors) all = all.filter((l) => !/"status":2\d\d/.test(l));
+  for (const line of all.slice(-n)) printLogLine(line, verbose);
+  if (!verbose && all.length > 0) {
+    out(dim('  （想看每个候选各自失败的原因：juhe logs -v；只看失败的加 -e）'));
+  }
 
   if (values.follow) {
     let offset = statSync(current).size;
@@ -982,7 +994,9 @@ function cmdLogs(args: string[]): number {
         const chunk = fd.subarray(offset).toString('utf8');
         offset = size;
         for (const line of chunk.split('\n')) {
-          if (line.trim()) printLogLine(line);
+          if (!line.trim()) continue;
+          if (onlyErrors && /"status":2\d\d/.test(line)) continue;
+          printLogLine(line, verbose);
         }
       } catch {
         /* ignore */
@@ -998,23 +1012,46 @@ function cmdLogs(args: string[]): number {
   return 0;
 }
 
-function printLogLine(raw: string): void {
+function printLogLine(raw: string, verbose = false): void {
   let l: RequestLog;
   try {
     l = JSON.parse(raw) as RequestLog;
   } catch {
     return;
   }
-  const time = new Date(l.ts).toISOString().slice(11, 19);
+  // 本地时间 —— 人在自己机器上看日志，UTC 只会让人多算一次时差
+  const time = new Date(l.ts).toTimeString().slice(0, 8);
   const status = l.status >= 200 && l.status < 300 ? green(String(l.status)) : red(String(l.status));
-  const fo = (l.failures?.length ?? 0) > 0 ? yellow(` ⇄${l.failures!.length}`) : '';
+  const failures = l.failures ?? [];
+  const fo = failures.length > 0 ? yellow(` ⇄${failures.length}`) : '';
   const tok =
     l.usage && (l.usage.inputTokens || l.usage.outputTokens)
       ? dim(` ${l.usage.inputTokens ?? 0}↑${l.usage.outputTokens ?? 0}↓`)
       : '';
+  const err = l.error && failures.length === 0 ? red(` ${l.error.slice(0, 80)}`) : '';
+
   out(
-    `${dim(time)} ${status} ${bold(l.alias || '-')} ${dim('→')} ${l.provider}` +
+    `${dim(time)} ${status} ${bold(l.alias || '-')} ${dim('→')} ${l.provider || dim('-')}` +
       `${l.model && l.model !== l.alias ? dim(`/${l.model}`) : ''} ` +
-      `${dim(`${l.ms}ms`)}${tok}${fo}${l.error ? red(` ${l.error.slice(0, 80)}`) : ''}`,
+      `${dim(`${l.ms}ms`)}${tok}${fo}${err}`,
   );
+
+  if (!verbose) return;
+
+  // 逐个候选摊开：谁被跳过、谁拒了、为什么。排查「为什么这个模型出不来」
+  // 全靠这一段 —— 只报最后一个候选等于没有诊断信息。
+  for (const f of failures) {
+    const where = f.model && f.model !== l.alias ? `${f.provider}/${f.model}` : f.provider;
+    const why = f.error ?? (f.status ? `HTTP ${f.status}` : '未知');
+    const skipped = /circuit open|breaker/i.test(why);
+    out(
+      `      ${skipped ? yellow('⏭') : red('✖')} ${where}` +
+        (f.status ? ` ${dim(String(f.status))}` : '') +
+        ` ${dim(`${f.ms}ms`)} ${skipped ? yellow(why) : red(why)}`,
+    );
+  }
+  // 只有请求真的成功时才说「最终由谁提供」—— 502 时说这句话是自相矛盾的
+  if (failures.length > 0 && l.provider && l.status >= 200 && l.status < 300) {
+    out(`      ${green('✔')} 最终由 ${bold(l.provider)} 提供`);
+  }
 }

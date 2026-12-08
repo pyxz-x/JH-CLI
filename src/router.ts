@@ -114,9 +114,50 @@ export function resolveCandidates(
  * 上游响应分类
  * ------------------------------------------------------------------ */
 
-/** 上游错误里「换个站再试就好」的信号。 */
-const MODEL_MISSING_RE =
-  /(model|模型)[^\n]{0,80}(not\s*(exist|found|available)|does\s*not\s*exist|不存在|未找到|不存|no\s*such)/i;
+/**
+ * 4xx 里「**这个上游供不了你要的东西**」的信号。
+ *
+ * 这类 400/422 的本质不是「请求写错了」，而是「这个站不提供它」——
+ * 属于路由问题，换个上游就好。实战里最常见的是这三种：
+ *
+ *   本分组不支持模型 gpt-6-luna，请更换分组或模型。This group does not support model …
+ *   本站已停用 /v1/chat/completions 接口，请改用 /v1/responses（Responses API）
+ *   model_not_found / The model `x` does not exist / 无可用渠道
+ *
+ * 判错方向的代价是不对称的：该换站却没换 → 用户拿不到结果；
+ * 不该换却换了 → 多花一次往返。所以这里的信号宁可放宽一点。
+ */
+const ROUTING_4XX: RegExp[] = [
+  // —— 模型层面：这个站 / 这个分组没有这个模型
+  /(分组|渠道|group|channel)[^\n]{0,40}(不支持|未开通|无可用|no\s*access|not\s*support)/i,
+  /(不支持|未开通|不提供|无法提供|无可用)[^\n]{0,24}(模型|model)/i,
+  /(模型|model)[^\n]{0,60}(不支持|未支持|未开通|不可用|not\s*supported|unsupported|not\s*available|unavailable|does\s*not\s*exist|not\s*exist|not\s*found|不存在|未找到|无此|没有)/i,
+  /(更换|切换|换个|请换|swap|switch)[^\n]{0,16}(分组|渠道|模型|group|channel|model)/i,
+  /\b(model_not_found|model_not_supported|invalid_model|unsupported_model|unknown_model|no_such_model)\b/i,
+  /(无可用|没有可用|暂无可用|no\s*available)[^\n]{0,16}(渠道|通道|上游|线路|channel|upstream|provider|route)/i,
+  /(渠道|通道|上游|线路)[^\n]{0,12}(不可用|已耗尽|全部失败|no\s*available)/i,
+  // —— 端点层面：这个站不认这个接口
+  /(接口|端点|endpoint|api)[^\n]{0,24}(已停用|停用|已下线|下线|禁用|不可用|disabled|deprecated|removed|no\s*longer)/i,
+  /responses\s*api/i,
+  /\/(v1\/)?responses\b/i,
+  /(改用|请用|请使用|use|switch\s*to)[^\n]{0,24}\/(v1\/)?responses/i,
+  /(不支持|does\s*not\s*support|not\s*support)[^\n]{0,24}(\/v1\/chat\/completions|chat\s*completions|\/v1\/completions)/i,
+];
+
+/** 在错误文本里找「这个站供不了」的证据，返回命中的原文片段。 */
+export function routingEvidence(bodyText: string): string | undefined {
+  if (!bodyText) return undefined;
+  for (const re of ROUTING_4XX) {
+    const m = re.exec(bodyText);
+    if (m) return m[0].replace(/\s+/g, ' ').trim().slice(0, 80);
+  }
+  return undefined;
+}
+
+/** 错误文本是否在要求 Responses API。 */
+export function wantsResponsesApi(bodyText: string): boolean {
+  return /responses\s*api|\/(v1\/)?responses\b/i.test(bodyText);
+}
 
 export type UpstreamVerdict =
   | { kind: 'retry'; reason: string }
@@ -126,8 +167,9 @@ export type UpstreamVerdict =
  * 判断一个非 2xx 的上游响应该不该触发故障转移。
  *
  * 原则：**只对「换个上游可能就好」的错误转移**。
- * 400 通常是调用方自己的请求有问题，换站也一样坏 —— 直接回传更快更可诊断。
- * 唯一例外是 body 里明说「模型不存在」，那本质上是这个站没有这个模型。
+ * 400 多数时候是调用方自己的请求有问题，换站也一样坏，直接回传更快更可诊断；
+ * 但只要有「这个站供不了」的证据（模型不在分组、端点已停用……），
+ * 那本质就是路由问题，必须换站。
  */
 export function classifyUpstreamFailure(status: number, bodyText: string): UpstreamVerdict {
   if (status === 429) return { kind: 'retry', reason: 'upstream 429 rate limited' };
@@ -144,8 +186,12 @@ export function classifyUpstreamFailure(status: number, bodyText: string): Upstr
   }
   if (status >= 500) return { kind: 'retry', reason: `upstream ${status}` };
 
-  if (status === 400 && MODEL_MISSING_RE.test(bodyText)) {
-    return { kind: 'retry', reason: 'upstream says model not available' };
+  // 剩下的 4xx：先看有没有「这个站供不了」的证据，有就换站
+  if (status >= 400 && status < 500) {
+    const evidence = routingEvidence(bodyText);
+    if (evidence) {
+      return { kind: 'retry', reason: `这个站供不了：${evidence}` };
+    }
   }
   return { kind: 'client-error', reason: `upstream ${status}` };
 }

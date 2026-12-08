@@ -89,6 +89,34 @@ async function bringUp(overrides = {}) {
         ],
       },
       {
+        alias: 'denied-group',
+        strategy: 'priority',
+        targets: [
+          { provider: 'oai', model: 'mock-groupdenied' },
+          { provider: 'oai', model: 'mock-echo' },
+        ],
+      },
+      {
+        alias: 'dead-endpoint',
+        strategy: 'priority',
+        targets: [
+          { provider: 'oai', model: 'mock-noendpoint' },
+          { provider: 'oai', model: 'mock-echo' },
+        ],
+      },
+      {
+        alias: 'badrequest-only',
+        targets: [{ provider: 'oai', model: 'mock-badrequest' }],
+      },
+      {
+        alias: 'all-router-fail',
+        strategy: 'priority',
+        targets: [
+          { provider: 'oai', model: 'mock-groupdenied' },
+          { provider: 'oai', model: 'mock-noendpoint' },
+        ],
+      },
+      {
         alias: 'fallback',
         strategy: 'priority',
         targets: [
@@ -425,6 +453,82 @@ test('fallbackOnly 目标只在主候选全挂时才被使用', async () => {
 });
 
 /* ------------------------------------------------------------------ *
+ * 4b. 4xx 里的「路由问题」必须触发故障转移
+ * ------------------------------------------------------------------ */
+
+test('400「本分组不支持模型 X」= 路由问题，必须换站', async () => {
+  const h = await bringUp();
+  try {
+    // 真实世界里最常见的一条：站还在、key 还有效，就是这个分组没有这个模型
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'denied-group', messages: [{ role: 'user', content: 'x' }] }),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    const json = await res.json();
+    assert.match(json.choices[0].message.content, /echo: x/, '应当换到支持该模型的那一站');
+
+    // 而且第一个候选确实被真实请求过（不是被熔断之类跳过）
+    const hit = h.mock.requests.filter((r) => r.body && r.body.model === 'mock-groupdenied');
+    assert.ok(hit.length >= 1, '应当真的打过第一个候选，而不是直接跳过');
+  } finally {
+    await h.close();
+  }
+});
+
+test('400「本站已停用 /v1/chat/completions，请改用 /v1/responses」也必须换站', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'dead-endpoint', messages: [{ role: 'user', content: 'y' }] }),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    assert.match((await res.json()).choices[0].message.content, /echo: y/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('请求本身有问题的 400 仍然不换站，原样回传（这条规则不能被前面放宽掉）', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'badrequest-only', messages: [{ role: 'user', content: 'x' }] }),
+    });
+    assert.equal(res.status, 400, await res.clone().text());
+    assert.match(await res.text(), /credential/, '上游的原始诊断信息要保留');
+  } finally {
+    await h.close();
+  }
+});
+
+test('所有候选都因路由原因失败时，502 要逐个列出原因，并点出 Responses API 的坑', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'all-router-fail', messages: [{ role: 'user', content: 'x' }] }),
+    });
+    assert.equal(res.status, 502);
+    const body = await res.text();
+
+    // 每个候选的具体原因都要能看到 —— 只报最后一个等于没有诊断信息
+    assert.match(body, /本分组不支持模型/, `应列出第一个候选的原因：${body}`);
+    assert.match(body, /已停用|responses/i, `应列出第二个候选的原因：${body}`);
+    assert.match(body, /2 个候选全部失败/, '应说明试了几个候选');
+    assert.match(body, /Responses API/, '应点明有的站要求 Responses API');
+  } finally {
+    await h.close();
+  }
+});
+
+/* ------------------------------------------------------------------ *
  * 5. 鉴权 / 模型列表 / 路由解析
  * ------------------------------------------------------------------ */
 
@@ -621,7 +725,9 @@ test('health 与 stats 端点可用', async () => {
   try {
     const health = await (await fetch(`${h.url}/health`)).json();
     assert.equal(health.ok, true);
-    assert.equal(health.routes, 10);
+    // 跟配置本身比，不写死数字 —— 加一条路由就要改测试是很糟的味道
+    assert.equal(health.routes, h.cfg.routes.length);
+    assert.ok(h.cfg.routes.length >= 10);
 
     const stats = await (await fetch(`${h.url}/stats`)).json();
     assert.ok(stats.totals !== undefined);

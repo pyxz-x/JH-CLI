@@ -22,7 +22,7 @@ import { watch, type FSWatcher } from 'node:fs';
 import { dirname } from 'node:path';
 import type { AddressInfo } from 'node:net';
 
-import type { Candidate, Config, GatewayKey, WireProtocol } from './types.ts';
+import type { AttemptRecord, Candidate, Config, GatewayKey, WireProtocol } from './types.ts';
 import {
   configPath,
   configWarnings,
@@ -35,7 +35,15 @@ import { buildRedactor, collectSecrets, type Redactor } from './redact.ts';
 import { LimiterRegistry } from './limit.ts';
 import { createLog, readRequestLogs, type RequestLog, type StatsSnapshot } from './log.ts';
 import { StreamMeter, errorMessageFromJson, usageFromJson } from './meter.ts';
-import { AbortedError, availableModels, classifyUpstreamFailure, dispatch, resolveCandidates, type AttemptResult } from './router.ts';
+import {
+  AbortedError,
+  availableModels,
+  classifyUpstreamFailure,
+  dispatch,
+  resolveCandidates,
+  wantsResponsesApi,
+  type AttemptResult,
+} from './router.ts';
 import { adapterForPath } from './adapters/index.ts';
 import { handleAdmin, staticAsset, uiPage, type AdminApi, type AdminSnapshot } from './web.ts';
 import { probeAll } from './probe.ts';
@@ -465,7 +473,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         entry.ms = Date.now() - startedAt;
         await sendResponse(
           res,
-          errorResponse(502, redact(`所有上游均不可用：${outcome.error ?? 'unknown'}`), protocol),
+          errorResponse(502, redact(summarizeFailures(requestedModel, outcome.failures)), protocol),
           { protocol },
         );
         return;
@@ -962,6 +970,42 @@ function modelsResponse(cfg: Config, protocol: WireProtocol, key: GatewayKey | '
       kind: m.kind,
     })),
   });
+}
+
+/**
+ * 把所有候选的失败原因汇总成一条可诊断的报错。
+ *
+ * 只报最后一个候选是没用的 —— 用户看到的是「所有上游都不可用」却不知道
+ * 每个站各自因为什么拒绝。三五个候选排下来，一眼就能看出是该换分组、
+ * 该补 key，还是该换个站。
+ */
+function summarizeFailures(alias: string, failures: AttemptRecord[]): string {
+  if (failures.length === 0) {
+    return `没有可用于 '${alias}' 的上游候选 —— 检查这个别名有没有配候选，以及候选上游是否被停用。`;
+  }
+  const lines = failures.map((f) => {
+    const where = f.model && f.model !== alias ? `${f.provider}/${f.model}` : f.provider;
+    const why = f.error ?? '未知原因';
+    const code = f.status ? ` (HTTP ${f.status})` : '';
+    return `  • ${where}${code}: ${why}`;
+  });
+
+  const out = [
+    `'${alias}' 的 ${failures.length} 个候选全部失败：`,
+    ...lines,
+  ];
+
+  // 有站要求 Responses API 是最容易误判的一种失败 —— 看起来像「模型不对」，
+  // 其实是「端点不对」。点明它，别让人白折腾分组。
+  if (failures.some((f) => wantsResponsesApi(f.error ?? ''))) {
+    out.push(
+      '',
+      '提示：有上游要求改用 Responses API（/v1/responses）。聚盒目前只转换 ' +
+        '/v1/chat/completions，暂不支持该端点 —— 需要的话请给该模型再挂一个支持 ' +
+        'chat/completions 的上游。',
+    );
+  }
+  return out.join('\n');
 }
 
 function modelNotFoundMessage(cfg: Config, requested: string): string {

@@ -59,12 +59,16 @@ const MODELS = [
   'mock-badjson',
   'mock-badstream',
   'mock-echokey',
+  'mock-groupdenied',
+  'mock-noendpoint',
   'mock-badrequest',
 ];
 
 /** 故障标记按「更具体的先匹配」排列。 */
 const FAULTS = [
   'echokey',
+  'groupdenied',
+  'noendpoint',
   'badrequest',
   'badstream',
   'badjson',
@@ -597,6 +601,24 @@ async function handle(req, res, requests) {
   }
   if (fault === 'rate') {
     sendError(res, 429, 'mock rate limited', { 'retry-after': '1' });
+    return;
+  }
+  if (fault === 'groupdenied') {
+    // 「本分组不支持模型 X」——本质是这个站供不了这个模型，属于路由问题而非请求问题
+    sendError(
+      res,
+      400,
+      `本分组不支持模型 ${model}，请更换分组或模型。This group does not support model ${model}; please switch group or model.`,
+    );
+    return;
+  }
+  if (fault === 'noendpoint') {
+    // 「本站已停用 /v1/chat/completions，请改用 /v1/responses」——端点层面的路由问题
+    sendError(
+      res,
+      400,
+      '本站已停用 /v1/chat/completions 接口，请改用 /v1/responses（Responses API），例如 Codex CLI 或在客户端里把接口类型选为 Responses。',
+    );
     return;
   }
   if (fault === 'badrequest') {

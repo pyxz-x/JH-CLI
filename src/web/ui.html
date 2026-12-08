@@ -149,6 +149,15 @@ details .body{display:grid;gap:11px;padding-top:11px}
 .pick:hover{background:#1b1f27}
 .pick input{flex:0 0 auto}
 .picker-empty{padding:10px 4px;color:var(--dim);font-size:12px}
+/* ---------- 日志 ---------- */
+.logtbl table{min-width:920px}
+.logtbl td.wrap{white-space:normal;font-family:var(--mono);font-size:12px;line-height:1.7;color:var(--dim)}
+.failrow>td{background:#131720;border-bottom:1px solid var(--line)}
+.failrow .fl{display:block;padding-left:2px}
+.failrow .fl.bad:before{content:'✖ ';color:var(--err)}
+.failrow .fl.skip:before{content:'⏭ ';color:var(--warn)}
+.failrow .fl.ok:before{content:'✔ ';color:var(--ok)}
+button.exp{background:none;border:0;color:var(--accent);cursor:pointer;padding:0 4px;font-size:12px}
 /* ---------- 一键聚合 ---------- */
 .agg{border:1px solid var(--line);border-radius:10px;background:var(--panel);margin-bottom:12px}
 .agg>summary{padding:9px 13px;cursor:pointer;font-size:13px}
@@ -188,6 +197,7 @@ details .body{display:grid;gap:11px;padding-top:11px}
     <section class="view" data-view="provider"></section>
     <section class="view" data-view="route"></section>
     <section class="view" data-view="key"></section>
+    <section class="view" data-view="log"></section>
   </main>
 </div>
 
@@ -200,7 +210,7 @@ const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const KEYS = 'juhe_key';
-const TABS = [['provider', '上游'], ['route', '路由'], ['key', '密钥']];
+const TABS = [['provider', '上游'], ['route', '路由'], ['key', '密钥'], ['log', '日志']];
 
 let S = null;          // GET /api/state
 let TAB = 'provider';
@@ -447,6 +457,7 @@ function render() {
   if (TAB === 'provider') renderProviders(banners);
   if (TAB === 'route') renderRoutes(banners);
   if (TAB === 'key') renderKeys(banners);
+  if (TAB === 'log') renderLogs(banners);
 }
 
 const banner = (b) => b.length ? '<div style="display:grid;gap:8px;margin-bottom:12px">' + b.join('') + '</div>' : '';
@@ -576,6 +587,96 @@ function renderKeys(banners) {
     + '<th>状态</th><th>允许模型</th><th></th></tr></thead><tbody>'
     + (rows || '<tr><td colspan="5"><div class="empty">还没有密钥。</div></td></tr>')
     + '</tbody></table></div>';
+}
+
+/* ---------------- 日志 ---------------- */
+
+let LOGS = null;          // null = 尚未加载
+let LOGS_LOADING = false;
+let LOGS_ONLY_ERR = false;
+let LOGS_N = 100;
+
+async function loadLogs() {
+  if (LOGS_LOADING) return;
+  LOGS_LOADING = true;
+  try {
+    LOGS = await api('GET', '/api/logs?n=' + LOGS_N);
+  } catch (e) {
+    LOGS = [];            // 置空而不是保持 null，否则会反复重试
+    fail(e);
+  } finally {
+    LOGS_LOADING = false;
+  }
+  render();
+}
+
+const hhmmss = (ts) => new Date(ts).toTimeString().slice(0, 8);
+const dur = (ms) => (ms >= 1000 ? (ms / 1000).toFixed(1) + 's' : ms + 'ms');
+
+function statusCell(code) {
+  const cls = code >= 200 && code < 300 ? 'on' : code >= 500 ? 'err' : 'warn';
+  return '<span class="badge ' + cls + '">' + code + '</span>';
+}
+
+function renderLogs(banners) {
+  const view = $('[data-view=log]');
+  if (LOGS === null) {
+    view.innerHTML = banner(banners) + '<div class="empty">正在读取日志…</div>';
+    loadLogs();
+    return;
+  }
+
+  const all = LOGS.slice().reverse();
+  const list = LOGS_ONLY_ERR ? all.filter((l) => !(l.status >= 200 && l.status < 300)) : all;
+  const failed = all.length - all.filter((l) => l.status >= 200 && l.status < 300).length;
+
+  const rows = list.map((l, i) => {
+    const fs = l.failures || [];
+    const tok = l.usage && (l.usage.inputTokens || l.usage.outputTokens)
+      ? '<span class="num">' + (l.usage.inputTokens || 0) + '↑ ' + (l.usage.outputTokens || 0) + '↓</span>'
+      : '<span class="num">—</span>';
+    const cell = fs.length
+      ? '<button type="button" class="exp" data-act="expand">⇄ ' + fs.length + ' ▾</button>'
+      : (l.error ? '<span class="hint" title="' + esc(l.error) + '">' + esc(l.error.slice(0, 34)) + '</span>' : '');
+    const main = '<tr>'
+      + '<td class="num">' + hhmmss(l.ts) + '</td>'
+      + '<td>' + statusCell(l.status) + '</td>'
+      + '<td><b>' + esc(l.alias || '-') + '</b></td>'
+      + '<td class="mono">' + esc(l.provider || '-')
+      + (l.model && l.model !== l.alias ? '<span class="hint"> / ' + esc(l.model) + '</span>' : '') + '</td>'
+      + '<td><span class="num">' + dur(l.ms) + '</span></td>'
+      + '<td>' + tok + '</td>'
+      + '<td>' + cell + '</td>'
+      + '</tr>';
+    if (fs.length === 0) return main;
+
+    const detail = fs.map((f) => {
+      const where = f.model && f.model !== l.alias ? f.provider + '/' + f.model : f.provider;
+      const why = f.error || (f.status ? 'HTTP ' + f.status : '未知');
+      const skip = /circuit open|breaker/i.test(why);
+      return '<span class="fl ' + (skip ? 'skip' : 'bad') + '">' + esc(where)
+        + (f.status ? '  ' + f.status : '') + '  ' + dur(f.ms) + '  ' + esc(why) + '</span>';
+    }).join('');
+    const tail = l.provider && l.status >= 200 && l.status < 300
+      ? '<span class="fl ok">最终由 ' + esc(l.provider) + ' 提供</span>' : '';
+
+    return main + '<tr class="failrow" data-detail="' + i + '" hidden><td colspan="7" class="wrap">'
+      + detail + tail + '</td></tr>';
+  }).join('');
+
+  view.innerHTML = banner(banners)
+    + '<div class="toolbar">'
+    + '<button class="btn" data-act="logrefresh">刷新</button>'
+    + '<button class="btn" data-act="logerr">' + (LOGS_ONLY_ERR ? '✓ 只看失败' : '只看失败') + '</button>'
+    + '<button class="btn" data-act="logmore">' + LOGS_N + ' 条 ▾</button>'
+    + '<span class="hint">最近 ' + all.length + ' 条 · 失败 ' + failed + ' 条'
+      + (failed ? ' · 点「⇄ n ▾」看每个候选各自怎么失败的' : '') + '</span>'
+    + '</div>'
+    + '<div class="scroll logtbl">' + (list.length
+      ? '<table><thead><tr><th>时间</th><th>状态</th><th>模型</th><th>上游</th><th>耗时</th>'
+        + '<th>token</th><th>候选</th></tr></thead><tbody>' + rows + '</tbody></table>'
+      : '<div class="empty">' + (LOGS_ONLY_ERR ? '没有失败的请求。' : '还没有请求记录。') + '</div>')
+    + '</div>';
 }
 
 /* ---------------- 上游表单 ---------------- */
@@ -835,7 +936,13 @@ function openSettings() {
 
 document.addEventListener('click', async (ev) => {
   const tab = ev.target.closest('[data-tab]');
-  if (tab) { TAB = tab.dataset.tab; location.hash = TAB; render(); return; }
+  if (tab) {
+    TAB = tab.dataset.tab;
+    if (TAB === 'log') LOGS = null;   // 每次进来都取最新
+    location.hash = TAB;
+    render();
+    return;
+  }
   const el = ev.target.closest('[data-act]');
   if (!el) return;
   const act = el.dataset.act;
@@ -874,6 +981,22 @@ document.addEventListener('click', async (ev) => {
         const ok = r.results.filter((x) => x.ok).length;
         toast('探活完成：' + ok + '/' + r.results.length + ' 个可达', ok === r.results.length ? 'ok' : 'warn');
       } finally { el.disabled = false; el.textContent = '全部探活'; }
+      return render();
+    }
+    if (act === 'expand') {
+      const row = el.closest('tr');
+      const next = row && row.nextElementSibling;
+      if (next && next.classList.contains('failrow')) {
+        next.hidden = !next.hidden;
+        el.textContent = el.textContent.replace(/[▾▴]/, next.hidden ? '▾' : '▴');
+      }
+      return;
+    }
+    if (act === 'logrefresh') { LOGS = null; return render(); }
+    if (act === 'logerr') { LOGS_ONLY_ERR = !LOGS_ONLY_ERR; return render(); }
+    if (act === 'logmore') {
+      LOGS_N = LOGS_N >= 500 ? 100 : 500;
+      LOGS = null;
       return render();
     }
     if (act === 'aggr') {
