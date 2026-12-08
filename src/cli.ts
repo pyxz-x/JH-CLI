@@ -25,6 +25,7 @@ import {
   isLoopbackHost,
   loadConfig,
   logDir,
+  makeCredential,
   maskKey,
   normalizeBaseUrl,
   parseTargetList,
@@ -273,6 +274,11 @@ function cmdInit(args: string[]): number {
     cfg.auth = 'key';
     cfg.keys = [{ key: issued, name: 'default' }];
   }
+
+  // 面板登录凭据：初始密码就用刚发的密钥（用户不必记两个），
+  // 没发密钥时（--open / 仅本机）另外生成一个，总之面板不能没有密码。
+  const panelPassword = issued ?? generateGatewayKey();
+  cfg.admin = makeCredential('admin', panelPassword);
   saveConfig(cfg);
 
   out(`${green('✔')} 已创建 ${bold(configPath())}`);
@@ -282,9 +288,15 @@ function cmdInit(args: string[]): number {
     out();
     out(`  网关密钥  ${bold(issued)}`);
     out(dim('  因为监听了 0.0.0.0，已自动开启鉴权。不想鉴权就 juhe init --open（自担风险）。'));
+    out(dim('  面板登录：账号 admin，密码同上（进面板后可改）。'));
   } else if (cfg.auth === 'none' && !isLoopbackHost(host)) {
     out();
     out(yellow('  ⚠ auth=none 且监听 0.0.0.0：同网段任何人都能拿你的上游额度。'));
+  }
+  if (!issued) {
+    out();
+    out(`  面板登录  ${bold('admin')} / ${bold(panelPassword)}`);
+    out(dim('  进面板后可改账号与密码。'));
   }
   out();
   out(bold('下一步'));

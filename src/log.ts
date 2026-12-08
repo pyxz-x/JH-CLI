@@ -24,6 +24,8 @@ export interface RequestLog {
   stream: boolean;
   /** 客户端 key 的名字（auth='none' 时为 undefined）。 */
   client?: string;
+  /** 来源 IP（已规范化，反代场景取 X-Forwarded-For 第一跳）。 */
+  ip?: string;
   /** 实际尝试过的候选数量，>1 说明发生了故障转移。 */
   attempts: number;
   failures?: AttemptRecord[];
@@ -54,6 +56,19 @@ export interface AliasStat {
   outputTokens: number;
 }
 
+/** 按来源 IP 聚合。 */
+export interface IpStat {
+  requests: number;
+  ok: number;
+  errors: number;
+  /** 最近一次请求时间。 */
+  lastAt: number;
+  /** 这个 IP 用过哪些网关 key 的名字。 */
+  clients: string[];
+  /** 这个 IP 请求过哪些模型。 */
+  models: string[];
+}
+
 export interface StatsSnapshot {
   startedAt: number;
   uptimeMs: number;
@@ -67,6 +82,8 @@ export interface StatsSnapshot {
   };
   providers: Record<string, ProviderStat>;
   aliases: Record<string, AliasStat>;
+  /** 按来源 IP。 */
+  ips: Record<string, IpStat>;
 }
 
 function emptyProvider(): ProviderStat {
@@ -90,6 +107,7 @@ export class Stats {
   #startedAt = Date.now();
   #providers = new Map<string, ProviderStat>();
   #aliases = new Map<string, AliasStat>();
+  #ips = new Map<string, IpStat>();
   #totals = {
     requests: 0,
     ok: 0,
@@ -138,6 +156,20 @@ export class Stats {
       if (e.usage?.inputTokens) a.inputTokens += e.usage.inputTokens;
       if (e.usage?.outputTokens) a.outputTokens += e.usage.outputTokens;
     }
+
+    if (e.ip) {
+      let ip = this.#ips.get(e.ip);
+      if (!ip) {
+        ip = { requests: 0, ok: 0, errors: 0, lastAt: 0, clients: [], models: [] };
+        this.#ips.set(e.ip, ip);
+      }
+      ip.requests += 1;
+      if (e.status >= 200 && e.status < 300) ip.ok += 1;
+      else ip.errors += 1;
+      ip.lastAt = Math.max(ip.lastAt, e.ts);
+      if (e.client && !ip.clients.includes(e.client)) ip.clients.push(e.client);
+      if (e.alias && !ip.models.includes(e.alias)) ip.models.push(e.alias);
+    }
   }
 
   snapshot(): StatsSnapshot {
@@ -145,12 +177,15 @@ export class Stats {
     for (const [k, v] of this.#providers) providers[k] = { ...v };
     const aliases: Record<string, AliasStat> = {};
     for (const [k, v] of this.#aliases) aliases[k] = { ...v };
+    const ips: Record<string, IpStat> = {};
+    for (const [k, v] of this.#ips) ips[k] = { ...v, clients: [...v.clients], models: [...v.models] };
     return {
       startedAt: this.#startedAt,
       uptimeMs: Date.now() - this.#startedAt,
       totals: { ...this.#totals },
       providers,
       aliases,
+      ips,
     };
   }
 }

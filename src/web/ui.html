@@ -224,6 +224,12 @@ button.exp:hover{text-decoration:underline}
 .pick select.ep{width:auto;flex:0 0 auto;font-size:12px;padding:2px 7px}
 .picker-empty{padding:10px 4px;color:var(--fg-faint);font-size:12px}
 
+/* ---------- 统计 ---------- */
+.stat-grid{display:grid;gap:var(--s4)}
+.sec-h{display:flex;align-items:center;gap:7px;font-size:12px;font-weight:600;
+  color:var(--fg-dim);letter-spacing:.04em;text-transform:uppercase;margin-bottom:var(--s2)}
+.stat-grid table{min-width:auto}
+
 /* ---------- 日志 ---------- */
 .logtbl table{min-width:940px}
 .logtbl td.wrap{white-space:normal;font-family:var(--mono);font-size:12px;line-height:1.8;
@@ -286,15 +292,18 @@ details .body{display:grid;gap:11px;padding-top:11px}
   <symbol id="i-list" viewBox="0 0 16 16"><path d="M5.5 4.5h8M5.5 8h8M5.5 11.5h8M2.5 4.5h.01M2.5 8h.01M2.5 11.5h.01"/></symbol>
   <symbol id="i-route" viewBox="0 0 16 16"><circle cx="3.6" cy="4" r="1.6"/><circle cx="12.4" cy="12" r="1.6"/><path d="M5.2 4h4.3a2 2 0 0 1 2 2v3.2"/></symbol>
   <symbol id="i-key" viewBox="0 0 16 16"><circle cx="5.6" cy="10.4" r="2.8"/><path d="M7.8 8.4l5-5M11 3.4l1.6 1.6M9.6 4.8l1.6 1.6"/></symbol>
+  <symbol id="i-chart" viewBox="0 0 16 16"><path d="M2.5 13.5h11"/><rect x="3.6" y="8" width="2.2" height="4.2"/><rect x="6.9" y="5" width="2.2" height="7.2"/><rect x="10.2" y="2.6" width="2.2" height="9.6"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.6"/><path d="M2.4 8h11.2M8 2.4c1.8 2 2.6 3.7 2.6 5.6S9.8 13.6 8 13.6 5.4 11.9 5.4 10 6.2 4.4 8 2.4z"/></symbol>
   <symbol id="i-cloud" viewBox="0 0 16 16"><path d="M4.4 11.6h7a2.6 2.6 0 1 0-.7-5.1A3.6 3.6 0 0 0 4 8.2a1.7 1.7 0 0 0 .4 3.4z"/></symbol>
 </defs></svg>
 <!-- 登录 -->
 <div id="login" hidden>
   <form id="login-form">
-    <h1>聚盒</h1>
-    <p>此网关已开启鉴权。输入网关密钥进入面板。</p>
-    <label><span>网关密钥</span><input id="login-key" type="password" autocomplete="off" placeholder="juhe_..."></label>
-    <button class="btn primary" type="submit">进入</button>
+    <h1><img class="logo" src="/icon.png" alt="" width="34" height="34">聚盒</h1>
+    <label><span>账号</span><input id="login-user" type="text" autocomplete="username" value="admin" spellcheck="false"></label>
+    <label><span>密码</span><input id="login-pass" type="password" autocomplete="current-password"></label>
+    <button class="btn primary" type="submit">登录</button>
+    <p class="hint" id="login-err" hidden></p>
   </form>
 </div>
 
@@ -316,6 +325,7 @@ details .body{display:grid;gap:11px;padding-top:11px}
     <section class="view" data-view="route"></section>
     <section class="view" data-view="key"></section>
     <section class="view" data-view="log"></section>
+    <section class="view" data-view="stat"></section>
   </main>
 </div>
 
@@ -328,7 +338,8 @@ const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const icon = (n) => '<svg class="i"><use href="#i-' + n + '"></use></svg>';
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const KEYS = 'juhe_key';
+const KEYS = 'juhe_key';   // 现在是会话令牌（sess_…），不再是网关密钥
+const USER = 'juhe_user';
 const PROTO_LABEL = {
   openai: 'Chat Completions',
   anthropic: 'Messages',
@@ -340,6 +351,7 @@ const TABS = [
   ['route', '路由', 'route'],
   ['key', '密钥', 'key'],
   ['log', '日志', 'list'],
+  ['stat', '统计', 'chart'],
 ];
 
 let S = null;          // GET /api/state
@@ -604,6 +616,7 @@ function render() {
   if (TAB === 'route') renderRoutes(banners);
   if (TAB === 'key') renderKeys(banners);
   if (TAB === 'log') renderLogs(banners);
+  if (TAB === 'stat') renderStats(banners);
 }
 
 const banner = (b) => b.length ? '<div style="display:grid;gap:8px;margin-bottom:12px">' + b.join('') + '</div>' : '';
@@ -868,6 +881,40 @@ function renderKeys(banners) {
     + '</tbody></table></div>';
 }
 
+/** 改账号 / 改密码。必须提供当前密码 —— 防止面板停在别人机器上被直接改掉。 */
+function openAccount() {
+  const form = modal('账号与密码',
+    '<div class="row">'
+    + F('username', '账号', localStorage.getItem(USER) || 'admin', { mono: true })
+    + F('currentPassword', '当前密码', '', { type: 'password', placeholder: '确认是你本人' })
+    + '</div>'
+    + '<div class="row">'
+    + F('password', '新密码', '', { type: 'password', placeholder: '留空则不改，至少 8 位' })
+    + F('password2', '再输一次', '', { type: 'password', placeholder: '与新密码一致' })
+    + '</div>',
+    '保存');
+
+  onSubmit = async (f) => {
+    const username = val(f, 'username');
+    const current = val(f, 'currentPassword');
+    const pw = val(f, 'password');
+    const pw2 = val(f, 'password2');
+    if (!username) throw new Error('账号不能为空');
+    if (!current) throw new Error('请填写当前密码');
+    if (pw && pw !== pw2) throw new Error('两次输入的新密码不一致');
+    if (pw && pw.length < 8) throw new Error('新密码至少 8 位');
+
+    const body = { username, currentPassword: current };
+    if (pw) body.password = pw;
+    const r = await api('PATCH', '/api/admin', body);
+    localStorage.setItem(USER, r.username || username);
+    (r.warnings || []).forEach((w) => toast(w, 'warn', 5000));
+    toast(r.passwordChanged ? '已更新账号与密码' : '已更新账号');
+    closeModal();
+    await refresh();
+  };
+}
+
 /* ---------------- 日志 ---------------- */
 
 let LOGS = null;          // null = 尚未加载
@@ -992,6 +1039,78 @@ function showSwitching(target, narrowed) {
     + '<a class="btn primary" href="' + esc(target) + '">打开新地址</a>'
     + '</div></div></div>');
   setTimeout(() => { location.href = target; }, 1200);
+}
+
+/* ---------------- 统计 ---------------- */
+
+/**
+ * 统计页：两个维度回答「谁在用」和「用了什么」。
+ *   模型 —— 哪些模型被调得最多（客户端请求的名字）
+ *   来源 IP —— 哪些机器在打这个网关，各自用哪个 key、调过哪些模型
+ * 数据全部来自 /api/state 的 stats（进程内累计 + 日志聚合），不额外查盘。
+ */
+function renderStats(banners) {
+  const st = S.stats || {};
+  const aliases = Object.entries(st.aliases || {})
+    .map(([name, v]) => ({ name, ...v }))
+    .sort((a, b) => b.requests - a.requests);
+  const ips = Object.entries(st.ips || {})
+    .map(([ip, v]) => ({ ip, ...v }))
+    .sort((a, b) => b.requests - a.requests);
+
+  const t = st.totals || { requests: 0, ok: 0, errors: 0, inputTokens: 0, outputTokens: 0 };
+  const rate = t.requests ? Math.round((t.ok / t.requests) * 100) + '%' : '—';
+
+  const modelRows = aliases.map((m) => '<tr>'
+    + '<td class="model mono">' + esc(m.name) + '</td>'
+    + '<td><span class="num">' + m.requests + '</span></td>'
+    + '<td><span class="num">' + m.ok + '</span></td>'
+    + '<td>' + (m.errors ? '<span class="badge err">' + m.errors + '</span>' : '<span class="num">0</span>') + '</td>'
+    + '<td><span class="num">' + fmt(m.inputTokens) + ' / ' + fmt(m.outputTokens) + '</span></td>'
+    + '</tr>').join('');
+
+  const ipRows = ips.map((v) => '<tr>'
+    + '<td class="mono">' + esc(v.ip) + '</td>'
+    + '<td><span class="num">' + v.requests + '</span></td>'
+    + '<td><span class="num">' + (v.requests ? Math.round((v.ok / v.requests) * 100) + '%' : '—') + '</span></td>'
+    + '<td>' + (v.clients.length ? v.clients.map((c) => '<span class="badge">' + esc(c) + '</span>').join('')
+        : '<span class="hint">—</span>') + '</td>'
+    + '<td class="trunc">' + (v.models.length ? esc(v.models.slice(0, 4).join('、'))
+        + (v.models.length > 4 ? dimMore(v.models.length - 4) : '') : '<span class="hint">—</span>') + '</td>'
+    + '<td><span class="num">' + (v.lastAt ? ago(v.lastAt) : '—') + '</span></td>'
+    + '</tr>').join('');
+
+  $('[data-view=stat]').innerHTML = banner(banners)
+    + '<div class="toolbar">'
+    + '<span class="badge">' + t.requests + ' 次请求</span>'
+    + '<span class="badge on">' + rate + ' 成功</span>'
+    + '<span class="badge">' + fmt(t.inputTokens) + ' / ' + fmt(t.outputTokens) + ' tokens</span>'
+    + '<span class="spacer"></span>'
+    + '<button class="btn" data-act="refresh">' + icon('refresh') + '刷新</button>'
+    + '</div>'
+    + '<div class="stat-grid">'
+    + '<div><div class="sec-h">' + icon('chart') + '模型调用</div>'
+      + '<div class="scroll"><table><thead><tr><th>模型</th><th>调用</th><th>成功</th><th>失败</th>'
+        + '<th>输入 / 输出 token</th></tr></thead><tbody>'
+        + (modelRows || '<tr><td colspan="5"><div class="empty">' + icon('chart') + '还没有调用记录</div></td></tr>')
+      + '</tbody></table></div></div>'
+    + '<div><div class="sec-h">' + icon('globe') + '来源 IP</div>'
+      + '<div class="scroll"><table><thead><tr><th>IP</th><th>请求</th><th>成功</th><th>客户端</th>'
+        + '<th>模型</th><th>最近</th></tr></thead><tbody>'
+        + (ipRows || '<tr><td colspan="6"><div class="empty">' + icon('globe') + '还没有来源记录</div></td></tr>')
+      + '</tbody></table></div></div>'
+    + '</div>';
+}
+
+const dimMore = (n) => '<span class="hint"> +' + n + '</span>';
+
+/** 相对时间：刚刚 / 3 分钟前 / 2 小时前。 */
+function ago(ts) {
+  const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (s < 30) return '刚刚';
+  if (s < 3600) return Math.round(s / 60) + ' 分钟前';
+  if (s < 86400) return Math.round(s / 3600) + ' 小时前';
+  return Math.round(s / 86400) + ' 天前';
 }
 
 /* ---------------- 上游表单 ---------------- */
@@ -1235,7 +1354,6 @@ function openSettings() {
       + '<option value="__custom"' + (!['0.0.0.0', '127.0.0.1'].includes(S.host) ? ' selected' : '') + '>其它（手动输入）</option>'
     + '</select></label>'
     + F('hostCustom', '自定义地址', !['0.0.0.0', '127.0.0.1'].includes(S.host) ? S.host : '', { mono: true, placeholder: '192.168.1.10' })
-    + F('port', '端口', S.port, { type: 'number' })
     + '</div>'
     + '<div class="row">'
     + '<label><span>鉴权</span><select name="auth">'
@@ -1248,7 +1366,11 @@ function openSettings() {
     + F('concurrency', '每上游并发', d.concurrency, { type: 'number', hint: '需重启' })
     + F('breakerThreshold', '熔断阈值', d.breakerThreshold, { type: 'number', hint: '需重启' })
     + F('breakerCooldownMs', '熔断冷却 ms', d.breakerCooldownMs, { type: 'number', hint: '需重启' })
-    + '</div></div></details>',
+    + '</div></div></details>'
+    + '<div class="row" style="align-items:center">'
+    + '<span class="hint">面板登录用账号 <b>' + esc(localStorage.getItem(USER) || 'admin') + '</b></span>'
+    + '<button type="button" class="btn fit" data-act="account">修改账号与密码</button>'
+    + '</div>',
     '保存');
 
   onSubmit = async (f) => {
@@ -1257,7 +1379,7 @@ function openSettings() {
     if (!host) throw new Error('监听地址不能为空');
     const body = {
       host,
-      port: num(f, 'port'),
+      // 端口只能从命令行改，这里不发
       auth: val(f, 'auth'),
       defaults: {
         timeoutMs: num(f, 'timeoutMs'),
@@ -1469,6 +1591,7 @@ document.addEventListener('click', async (ev) => {
         });
       return;
     }
+    if (act === 'account') { closeModal(); return openAccount(); }
     if (act === 'rdetail') {
       return openTestDetail(el.dataset.alias);
     }
@@ -1537,15 +1660,44 @@ document.addEventListener('click', async (ev) => {
 
 $('#login-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  const v = $('#login-key').value.trim();
-  if (!v) return;
-  localStorage.setItem(KEYS, v);
-  try { await refresh(); } catch (e) { localStorage.removeItem(KEYS); fail(e); }
+  const user = $('#login-user').value.trim();
+  const pass = $('#login-pass').value;
+  const errBox = $('#login-err');
+  errBox.hidden = true;
+  if (!user || !pass) { errBox.textContent = '账号和密码都要填'; errBox.hidden = false; return; }
+
+  const btn = $('#login-form button[type=submit]');
+  btn.disabled = true;
+  try {
+    let res;
+    try {
+      res = await fetch('/api/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: user, password: pass }),
+      });
+    } catch { throw new Error('连不上网关进程'); }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.token) {
+      errBox.textContent = data.error || (res.status === 401 ? '账号或密码不正确' : 'HTTP ' + res.status);
+      errBox.hidden = false;
+      return;
+    }
+    localStorage.setItem(KEYS, data.token);
+    localStorage.setItem(USER, data.username || user);
+    $('#login-pass').value = '';
+    await refresh();
+  } catch (e) {
+    errBox.textContent = e instanceof Error ? e.message : String(e);
+    errBox.hidden = false;
+  } finally { btn.disabled = false; }
 });
 $('#btn-refresh').addEventListener('click', () => refresh().catch(fail));
 $('#btn-settings').addEventListener('click', () => openSettings());
-$('#btn-logout').addEventListener('click', () => {
+$('#btn-logout').addEventListener('click', async () => {
+  try { await api('POST', '/api/logout'); } catch { /* 会话可能已过期 */ }
   localStorage.removeItem(KEYS);
+  localStorage.removeItem(USER);
   askLogin(false);
   toast('已退出');
 });
@@ -1553,10 +1705,15 @@ $('#btn-logout').addEventListener('click', () => {
 function askLogin(wrong) {
   $('#app').hidden = true;
   $('#login').hidden = false;
-  $('#login-key').value = '';
-  if (wrong) $('#login-key').placeholder = '密钥无效，请重新输入';
+  $('#login-pass').value = '';
+  const errBox = $('#login-err');
+  if (wrong) { errBox.textContent = '登录已失效，请重新登录'; errBox.hidden = false; }
+  else errBox.hidden = true;
   clearInterval(POLL);
-  setTimeout(() => $('#login-key').focus(), 40);
+  setTimeout(() => {
+    const u = $('#login-user');
+    (u.value ? $('#login-pass') : u).focus();
+  }, 40);
 }
 
 async function refresh() {

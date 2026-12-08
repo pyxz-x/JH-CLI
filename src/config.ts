@@ -17,7 +17,9 @@ import {
 import { chmodSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import type {
+  AdminCredential,
   Config,
   ProviderConfig,
   RouteConfig,
@@ -439,6 +441,54 @@ export function parseTargetList(spec: string): RouteTarget[] {
     .filter((s) => s.length > 0);
   if (parts.length === 0) throw new Error('目标列表为空');
   return parts.map(parseTarget);
+}
+
+/* ------------------------------------------------------------------ *
+ * 面板管理员凭据
+ * ------------------------------------------------------------------ */
+
+const SCRYPT_KEYLEN = 32;
+
+/** scrypt 派生。用默认参数（N=16384）—— 登录是低频操作，没必要调参。 */
+export function hashPassword(password: string, salt: string): string {
+  return scryptSync(password, salt, SCRYPT_KEYLEN).toString('hex');
+}
+
+/** 造一份新凭据（随机盐 + 派生哈希）。 */
+export function makeCredential(username: string, password: string): AdminCredential {
+  const salt = randomBytes(16).toString('hex');
+  return { username, salt, passwordHash: hashPassword(password, salt) };
+}
+
+/** 常量时间比对，避免用响应时间试探密码。 */
+export function verifyCredential(
+  cred: AdminCredential,
+  username: string,
+  password: string,
+): boolean {
+  if (cred.username !== username) return false;
+  const got = Buffer.from(hashPassword(password, cred.salt), 'hex');
+  const want = Buffer.from(cred.passwordHash, 'hex');
+  if (got.length !== want.length) return false;
+  return timingSafeEqual(got, want);
+}
+
+/**
+ * 校验面板登录。
+ *
+ * 配置里还没有 admin 时（老配置、或用户从没改过密码），退化为
+ * 「用户名 admin + 任一启用的网关密钥」—— 这就是「初始密码等于初始密钥」
+ * 那条约定，只是不落盘，避免凭空多出一份重复的凭据。
+ */
+export function verifyLogin(cfg: Config, username: string, password: string): boolean {
+  if (cfg.admin) return verifyCredential(cfg.admin, username, password);
+  if (username !== 'admin') return false;
+  return cfg.keys.some((k) => {
+    if (k.disabled) return false;
+    const a = Buffer.from(k.key);
+    const b = Buffer.from(password);
+    return a.length === b.length && timingSafeEqual(a, b);
+  });
 }
 
 /** 脱敏展示密钥。`${ENV}` 形式的占位符不是秘密，原样展示更有用。 */

@@ -30,6 +30,8 @@ import {
   configWarnings,
   findProvider,
   generateGatewayKey,
+  makeCredential,
+  verifyLogin,
   isLoopbackHost,
   maskKey,
   normalizeBaseUrl,
@@ -200,6 +202,9 @@ export async function handleAdmin(req: AdminRequest): Promise<Response> {
     case 'settings':
       return handleSettings(method, body, api);
 
+    case 'admin':
+      return handleAdminCredential(method, body, api);
+
     default:
       return jsonResponse(
         { ok: false, errors: [`未知管理接口 ${method} ${path}`], warnings: [] },
@@ -365,6 +370,7 @@ export function buildState(api: AdminApi): unknown {
       totals: snap.totals,
       providers: snap.providers,
       aliases: snap.aliases,
+      ips: snap.ips,
     },
     warnings: configWarnings(cfg),
     errors: validateConfig(cfg),
@@ -836,6 +842,58 @@ function handleKeys(
 }
 
 /* ------------------------------------------------------------------ *
+ * 管理员凭据
+ * ------------------------------------------------------------------ */
+
+/**
+ * 改账号 / 改密码。
+ *
+ * 必须提供**当前密码**才算数：面板可能停在别人的浏览器上，
+ * 不给这个约束就等于任何摸到已登录页面的人都能改掉管理员。
+ * 改完立即生效；已签发的会话不回收（回收会让用户自己掉线，那应该是另一个动作）。
+ */
+function handleAdminCredential(method: string, body: Rec | undefined, api: AdminApi): Response {
+  if (method !== 'PATCH' && method !== 'PUT') return methodNotAllowed(method, '/api/admin');
+  if (!body) return fail('请求体必须是 JSON 对象');
+
+  const cfg = api.getConfig();
+  const errors: string[] = [];
+
+  const current = takeString(body, 'currentPassword', errors);
+  if (!current) errors.push('请填写当前密码');
+
+  const nextUser = takeString(body, 'username', errors) ?? cfg.admin?.username ?? 'admin';
+  const nextPass = takeString(body, 'password', errors);
+
+  if (errors.length > 0) return fail(...errors);
+
+  // 当前密码对不对：走与登录完全相同的那条校验，避免两套判定漂移
+  if (!verifyLogin(cfg, cfg.admin?.username ?? 'admin', current as string)) {
+    return jsonResponse({ ok: false, errors: ['当前密码不正确'], warnings: [] }, 403);
+  }
+
+  if (!/^[A-Za-z0-9._-]{2,32}$/.test(nextUser)) {
+    return fail('账号只能是 2-32 位的字母、数字、点、下划线、减号');
+  }
+  if (nextPass !== undefined && nextPass.length < 8) {
+    return fail('密码至少 8 位');
+  }
+
+  const password = nextPass ?? (current as string);
+  const next: Config = { ...cfg, admin: makeCredential(nextUser, password) };
+  const res = commit(api, next);
+  if (!res.ok) return toResponse(res);
+
+  return jsonResponse({
+    ok: true,
+    errors: [],
+    warnings: res.warnings,
+    username: nextUser,
+    passwordChanged: nextPass !== undefined,
+  });
+}
+
+/* ------------------------------------------------------------------ *
  * settings
  * ------------------------------------------------------------------ */
 
@@ -872,14 +930,10 @@ async function handleSettings(
     }
   }
 
+  // 端口只能从命令行改：面板改端口会让「当前这个页面」自己失联，
+  // 而改端口本来就是部署期的事，不属于运行期配置。
   if ('port' in body) {
-    const port = takeInt(body, 'port', errors, undefined, 0);
-    if (port === undefined) errors.push('port 必须是正整数');
-    else if (port > 65535) errors.push('port 不能超过 65535');
-    else {
-      patch.port = port;
-      restartRequired.push('port');
-    }
+    errors.push('端口只能通过命令行修改：juhe serve --port <端口>');
   }
 
   if ('auth' in body) {
@@ -915,9 +969,10 @@ async function handleSettings(
   const warnings = [...res.warnings];
   const bound: string[] = [];
 
-  // 端口/监听地址变了就当场重绑 —— 不必让用户自己重启，
+  // 监听地址变了就当场重绑 —— 不必让用户自己重启，
   // 也不必把面板看到一半的东西全丢掉（统计、熔断、限流都是同一个进程里的状态）。
-  const endpointChanged = patch.host !== undefined || patch.port !== undefined;
+  // 端口不在此列：它只能从命令行改。
+  const endpointChanged = patch.host !== undefined;
   if (endpointChanged && api.rebind) {
     try {
       const b = await api.rebind(next.host, next.port);

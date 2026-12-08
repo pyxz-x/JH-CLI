@@ -17,7 +17,7 @@
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
 import { dirname } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -28,9 +28,11 @@ import {
   configWarnings,
   expandEnv,
   loadConfig,
+  makeCredential,
   resolvedProvider,
   saveConfig,
   validateConfig,
+  verifyLogin,
 } from './config.ts';
 import { buildRedactor, collectSecrets, type Redactor } from './redact.ts';
 import { LimiterRegistry } from './limit.ts';
@@ -107,6 +109,21 @@ function normalizePath(p: string): string {
 const OPENAI_AMBIENT = new Set(['openai']);
 
 /**
+ * 取客户端 IP。
+ *
+ * 反代后面 socket 看到的是 127.0.0.1，所以要读 X-Forwarded-For 的第一跳；
+ * 同时把 IPv6 映射写法（::ffff:127.0.0.1）归一成 IPv4 —— 否则同一台机器
+ * 会以两种形式各记一条统计，看起来像两个用户。
+ */
+function clientIp(req: IncomingMessage): string {
+  const xff = req.headers['x-forwarded-for'];
+  const fromHeader = typeof xff === 'string' ? xff.split(',')[0]?.trim() : undefined;
+  const raw = (fromHeader && fromHeader.length > 0 ? fromHeader : req.socket.remoteAddress) ?? '';
+  const v4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(raw);
+  return (v4 ? v4[1] : raw) || 'unknown';
+}
+
+/**
  * 判定入口协议。
  *
  * 铁律：**路径能定位协议时就只听路径的**。靠请求头猜协议非常危险 ——
@@ -151,10 +168,46 @@ function extractToken(req: IncomingMessage): string | undefined {
   return undefined;
 }
 
-function authenticate(req: IncomingMessage, cfg: Config): GatewayKey | 'anonymous' | undefined {
+/**
+ * 面板登录会话。
+ *
+ * 内存里存，不落盘：重启后重新登录即可，省掉一份需要保护的状态文件。
+ * token 只从 Authorization/x-api-key 里认，和网关密钥走同一条提取路径。
+ */
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const sessions = new Map<string, number>();
+
+function issueSession(): string {
+  const token = `sess_${randomBytes(24).toString('base64url')}`;
+  sessions.set(token, Date.now() + SESSION_TTL_MS);
+  return token;
+}
+
+function sessionValid(token: string): boolean {
+  const exp = sessions.get(token);
+  if (exp === undefined) return false;
+  if (exp < Date.now()) {
+    sessions.delete(token);
+    return false;
+  }
+  return true;
+}
+
+function dropSession(token: string): void {
+  sessions.delete(token);
+}
+
+/** 请求者的身份：网关密钥 / 已登录的面板管理员 / 匿名。 */
+type Identity = GatewayKey | 'admin' | 'anonymous';
+
+function authenticate(req: IncomingMessage, cfg: Config): Identity | undefined {
   if (cfg.auth === 'none') return 'anonymous';
   const token = extractToken(req);
   if (!token) return undefined;
+
+  // 会话令牌先判：面板登录后走这条，与网关密钥互不干扰
+  if (sessionValid(token)) return 'admin';
+
   const got = sha(token);
   for (const k of cfg.keys) {
     if (k.disabled) continue;
@@ -164,8 +217,9 @@ function authenticate(req: IncomingMessage, cfg: Config): GatewayKey | 'anonymou
 }
 
 /** 模型白名单匹配，支持 `*` 通配。 */
-function modelAllowed(key: GatewayKey | 'anonymous', model: string): boolean {
-  if (key === 'anonymous') return true;
+function modelAllowed(key: Identity, model: string): boolean {
+  // 面板管理员与匿名都没有模型限制 —— 管理员是配置者，不是调用方
+  if (key === 'anonymous' || key === 'admin') return true;
   const allow = key.allow;
   if (!allow || allow.length === 0) return true;
   return allow.some((pat) => {
@@ -545,6 +599,49 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       }
     }
 
+    // ---- 登录 / 登出（登录本身当然不能要求已登录） ----
+    if (path === '/api/login' && req.method === 'POST') {
+      const raw = await readBody(req).catch(() => undefined);
+      if (raw === undefined) {
+        sendJson(res, 413, { ok: false, error: '请求体过大' });
+        return;
+      }
+      let cred: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(raw.toString('utf8') || '{}');
+        if (parsed && typeof parsed === 'object') cred = parsed as Record<string, unknown>;
+      } catch {
+        sendJson(res, 400, { ok: false, error: '请求体不是合法 JSON' });
+        return;
+      }
+      const username = typeof cred.username === 'string' ? cred.username : '';
+      const password = typeof cred.password === 'string' ? cred.password : '';
+      const pw = Buffer.from(password);
+      if (pw.length > 512) {
+        sendJson(res, 413, { ok: false, error: '密码过长' });
+        return;
+      }
+      if (!verifyLogin(cfg, username, password)) {
+        // 统一话术：不告诉对方到底是账号错还是密码错
+        sendJson(res, 401, { ok: false, error: '账号或密码不正确' });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        token: issueSession(),
+        username,
+        expiresInMs: SESSION_TTL_MS,
+      });
+      return;
+    }
+
+    if (path === '/api/logout' && req.method === 'POST') {
+      const t = extractToken(req);
+      if (t) dropSession(t);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     // ---- 鉴权 ----
     const key = authenticate(req, cfg);
     if (key === undefined) {
@@ -686,7 +783,8 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       status: 0,
       ms: 0,
       stream: wantsStream,
-      client: key === 'anonymous' ? undefined : key.name,
+      client: key === 'anonymous' ? undefined : key === 'admin' ? 'admin' : key.name,
+      ip: clientIp(req),
       attempts: 0,
       reqBytes: raw.length,
     };
@@ -1256,7 +1354,7 @@ function toHeaders(req: IncomingMessage): Headers {
   return h;
 }
 
-function modelsResponse(cfg: Config, protocol: WireProtocol, key: GatewayKey | 'anonymous'): Response {
+function modelsResponse(cfg: Config, protocol: WireProtocol, key: Identity): Response {
   const models = availableModels(cfg).filter((m) => modelAllowed(key, m.id));
   if (protocol === 'anthropic') {
     const data = models.map((m) => ({

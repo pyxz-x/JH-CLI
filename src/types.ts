@@ -143,6 +143,22 @@ export interface RouteConfig {
   strategy?: 'balance' | 'priority';
 }
 
+/**
+ * 面板管理员凭据。
+ *
+ * 与网关密钥（`keys`）是两件事：`keys` 给客户端调 API 用，这里只管登录面板。
+ * 初始密码等于 `juhe init` 打印的那把密钥，用户不必记两个。
+ *
+ * 密码只存 scrypt 派生值 + 随机盐 —— 配置文件和备份里都不该出现可用的明文密码。
+ */
+export interface AdminCredential {
+  username: string;
+  /** scrypt 派生结果的 hex。 */
+  passwordHash: string;
+  /** 每个凭据独立的随机盐（hex）。 */
+  salt: string;
+}
+
 /** 发给客户端（而非上游）的网关密钥。 */
 export interface GatewayKey {
   key: string;
@@ -164,6 +180,11 @@ export interface Config {
    */
   auth: 'none' | 'key';
   keys: GatewayKey[];
+  /**
+   * 面板登录凭据。缺失时退化为「用户名 admin + 任一启用的网关密钥」，
+   * 这样老配置不用手动迁移，用户改一次密码后就会落成正式凭据。
+   */
+  admin?: AdminCredential;
   providers: ProviderConfig[];
   routes: RouteConfig[];
   defaults: {
