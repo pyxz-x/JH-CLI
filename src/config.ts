@@ -168,8 +168,8 @@ export function validateConfig(cfg: Config): string[] {
         out.push(`provider ${p.id}: 环境变量未设置 \${${name}}`);
       }
     }
-    if (p.type !== 'openai' && p.type !== 'anthropic') {
-      out.push(`provider ${p.id}: type 只能是 'openai' 或 'anthropic'`);
+    if (p.type !== 'openai' && p.type !== 'anthropic' && p.type !== 'responses') {
+      out.push(`provider ${p.id}: type 只能是 'openai' | 'anthropic' | 'responses'`);
     }
     if (p.apiKey) {
       for (const name of unresolvedEnvNames(p.apiKey)) {

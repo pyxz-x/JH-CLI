@@ -30,6 +30,7 @@
 | 模型别名 | 客户端只认别名，网关翻译成任意上游的真实模型名：`sonnet → relay-a:claude-sonnet-4` |
 | 故障转移 | 只对「换个上游可能就好」的错误换站，且严格限定在首字节发给客户端之前 |
 | 同端口双协议 | `/v1/messages` 与 `/v1/chat/completions` 路径不冲突，一个进程全包 |
+| 三种上游方言 | `openai`（chat/completions）· `anthropic`（messages）· `responses`（Responses API） |
 | 配置 | 命令行与 Web 面板共用同一份 `config.json`，改动热重载生效，不需要重启 |
 | 部署 | 零依赖零构建，一条命令起服务：`juhe serve` |
 | 默认监听 | `0.0.0.0:28080` 开箱即局域网可达，出厂自带鉴权 |
@@ -130,6 +131,7 @@ juhe serve
 - 新建上游填完 Base URL 点「拉取该站模型」，直接勾选该站支持的模型（拉不到也能手工敲）
 - 路由页有一键聚合：同名模型散在多个中转时，点一下就把它们全部挂成一个别名
 - 日志页把每个请求的候选链摊开：谁被跳过、谁拒了、为什么 —— 排查「这个模型为什么出不来」全靠它
+- 路由卡片上有「测试」：对每个候选各发一次最小的真实请求，逐一回报「这个站能不能出这个模型」
 - 上游密钥永不回传：只显示脱敏串（`${ENV}` 占位符原样显示，它本来就不是秘密）。
   「复制」因此不带密钥并提示重填；编辑时留空 = 保持原值，清除有单独勾选框
 
@@ -190,6 +192,32 @@ sonnet → [ relay-a:claude-sonnet-4-20250514   weight 3 ]   ← 主池，加权
 
 ---
 
+## 上游方言
+
+上游按方言声明 `type`，网关负责与客户端方言对接。三种都支持：
+
+| type | 上游说 | 用在哪 |
+| --- | --- | --- |
+| `openai` | `/v1/chat/completions` | 绝大多数中转站、OpenAI 兼容服务 |
+| `anthropic` | `/v1/messages` | Claude 官方与 Anthropic 兼容中转 |
+| `responses` | `/v1/responses` | 已停用 chat/completions、只留 Responses API 的站 |
+
+```bash
+# 只认 Responses 的站
+juhe provider add resp-b --type responses --base https://relay.example.com --key '${KEY_B}'
+```
+
+Responses 与 chat 不是小改，转换器处理三处根本差异：请求体（`input` 条目 + 顶层 `instructions`
+vs `messages`）、工具定义（扁平 vs 嵌套 `function`）、流式事件（语义事件 vs delta 分片）。
+客户端说 anthropic 时会走两跳（anthropic → chat → responses），复用已有并测过的转换器。
+
+> 少数中转站把 Responses 挂在别的路径上，用 `responsesPath` 覆盖，默认 `/v1/responses`。
+>
+> 顺带一提：`/v1/models` 探活（`juhe doctor`）对只认 Responses 的站可能不准 ——
+> 那个站可能压根没有 `/v1/models`。判断「能不能用」请以路由的**测试**为准。
+
+---
+
 ## 模型收口
 
 网关对外只暴露一份模型清单（`GET /v1/models`），客户端的模型下拉直接读它。
@@ -211,7 +239,8 @@ sonnet → [ relay-a:claude-sonnet-4-20250514   weight 3 ]   ← 主池，加权
 ```
 juhe init [--host H] [--port P] [--force] [--open]
 
-juhe provider add <id> --type openai|anthropic --base <url> [--key K]
+juhe provider add <id> --type openai|anthropic|responses --base <url> [--key K]
+                    [--responses-path /v1/responses]
                     [--models m1,m2] [--rpm N] [--concurrency N]
                     [--header 'Name: Value']... [--auth-style bearer|x-api-key|none]
                     [--version 2023-06-01] [--no-stream-usage] [--note 备注]
@@ -323,6 +352,19 @@ juhe models           # 客户端实际能选到的模型名（已去重）
 ```
 
 面板的「日志」页签是同一份数据，点「⇄ n ▾」展开候选链。
+
+想知道**某个模型在某个站上到底能不能用**，用路由卡片的「测试」——它对每个候选各发一次
+最小的真实请求（约一个 token），逐一回报结果与内容样本。它**不计入熔断**，所以可以反复试：
+
+```
+2/3 个候选可用
+  ✔ chat-a/mock-echo        200  4ms   echo: ping
+  ✔ resp-b/mock-resp        200  2ms   echo: ping
+  ✖ denied-c/mock-groupdenied 400 2ms  本分组不支持模型 mock-groupdenied，请更换分组或模型。
+```
+
+对应的接口是 `POST /api/test`，body 传 `{provider, model}` 测单个，传 `{alias}` 测整条路由；
+加 `stream: true` 则用流式方式测（很多站的流式和非流式是两套实现，会一条通一条不通）。
 
 502 的响应体本身也会逐个列出候选与原因，例如：
 

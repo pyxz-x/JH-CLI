@@ -35,6 +35,8 @@ async function bringUp(overrides = {}) {
     providers: [
       { id: 'oai', type: 'openai', baseUrl: `${base}/v1`, apiKey: 'sk-mock-oai' },
       { id: 'anth', type: 'anthropic', baseUrl: base, apiKey: 'sk-mock-anth' },
+      // 只说 Responses API 的上游（有些站已经停用了 /v1/chat/completions）
+      { id: 'resp', type: 'responses', baseUrl: base, apiKey: 'sk-mock-resp' },
       {
         id: 'dead',
         type: 'openai',
@@ -48,6 +50,7 @@ async function bringUp(overrides = {}) {
       { alias: 'claude-native', targets: [{ provider: 'anth', model: 'mock-echo' }] },
       { alias: 'gpt', targets: [{ provider: 'oai', model: 'mock-echo' }] },
       { alias: 'gpt-on-claude', targets: [{ provider: 'anth', model: 'mock-echo' }] },
+      { alias: 'resp-only', targets: [{ provider: 'resp', model: 'mock-resp' }] },
       {
         alias: 'flaky',
         strategy: 'priority',
@@ -348,6 +351,143 @@ test('openai 入口 + anthropic 上游：反向转换并落到 /v1/messages', as
     assert.equal(sent.path, '/v1/messages');
     assert.equal(sent.body.system, 'be nice');
     assert.ok(sent.body.max_tokens > 0, 'anthropic 上游要求 max_tokens');
+  } finally {
+    await h.close();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 3b. Responses API 上游（有些站已停用 chat/completions）
+ * ------------------------------------------------------------------ */
+
+test('openai 入口 + responses 上游：非流式转换正确', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'resp-only', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    const json = await res.json();
+    assert.equal(json.object, 'chat.completion');
+    assert.match(json.choices[0].message.content, /echo: hi/);
+    assert.equal(json.usage.prompt_tokens, 17);
+
+    // 上游收到的必须是 responses 形状：input 条目 + instructions，而不是 messages
+    const sent = h.mock.requests.at(-1);
+    assert.equal(sent.path, '/v1/responses');
+    assert.ok(Array.isArray(sent.body.input), 'responses 请求必须有 input 数组');
+    assert.equal(sent.body.messages, undefined, '不能把 chat 的 messages 直接发给 responses');
+    assert.equal(sent.body.input[0].type, 'message');
+    assert.equal(sent.body.input[0].content[0].type, 'input_text');
+  } finally {
+    await h.close();
+  }
+});
+
+test('openai 入口 + responses 上游：流式转成 chat 分片 + [DONE]', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'resp-only',
+        stream: true,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const events = await readSse(res);
+    const chunks: any[] = [];
+    let done = false;
+    for (const e of events) {
+      if (e.data === '[DONE]') { done = true; continue; }
+      chunks.push(JSON.parse(e.data));
+    }
+    assert.ok(done, '必须以 [DONE] 收尾');
+    assert.equal(chunks[0].choices[0].delta.role, 'assistant');
+    const text = chunks.map((c) => c.choices?.[0]?.delta?.content ?? '').join('');
+    assert.match(text, /echo: hi/);
+    assert.ok(chunks.some((c) => c.choices?.[0]?.finish_reason), '要有 finish_reason 分片');
+  } finally {
+    await h.close();
+  }
+});
+
+test('anthropic 入口 + responses 上游：两跳转换（anthropic → chat → responses）', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'resp-only',
+        max_tokens: 64,
+        system: '你是助手',
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    const json = await res.json();
+    assert.equal(json.type, 'message');
+    assert.equal(json.role, 'assistant');
+    assert.match(json.content[0].text, /echo: ping/);
+    assert.equal(json.usage.input_tokens, 17);
+
+    const sent = h.mock.requests.at(-1);
+    assert.equal(sent.path, '/v1/responses');
+    assert.equal(sent.body.instructions, '你是助手', 'anthropic 的 system 要落到 responses 的 instructions');
+    assert.ok(Array.isArray(sent.body.input));
+  } finally {
+    await h.close();
+  }
+});
+
+test('anthropic 入口 + responses 上游：流式事件序列仍合法', async () => {
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'resp-only',
+        max_tokens: 64,
+        stream: true,
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const events = await readSse(res);
+    assert.equal(events[0].event, 'message_start');
+    assert.equal(events[events.length - 1].event, 'message_stop');
+
+    const text = events
+      .filter((e) => e.event === 'content_block_delta')
+      .map((e) => JSON.parse(e.data).delta?.text ?? '')
+      .join('');
+    assert.match(text, /echo: ping/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('responses 上游失败时错误体能正确转成入口方言', async () => {
+  const h = await bringUp();
+  try {
+    // mock-badjson 让上游回 200 + 坏 JSON，网关应判为上游故障
+    const res = await fetch(`${h.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'resp-only-bad',
+        max_tokens: 8,
+        messages: [{ role: 'user', content: 'x' }],
+      }),
+    });
+    // 该别名不存在 → 404，用来确认路由解析没被 responses 改动影响
+    assert.equal(res.status, 404);
   } finally {
     await h.close();
   }

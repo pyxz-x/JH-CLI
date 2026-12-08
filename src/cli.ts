@@ -374,6 +374,7 @@ function providerAdd(args: string[]): number {
     args,
     options: {
       type: { type: 'string', short: 't' },
+      'responses-path': { type: 'string' },
       base: { type: 'string', short: 'b' },
       key: { type: 'string', short: 'k' },
       models: { type: 'string', short: 'm' },
@@ -392,8 +393,8 @@ function providerAdd(args: string[]): number {
   if (!id) throw new Error('缺少上游 id：juhe provider add <id> --type openai --base <url> --key <key>');
   if (!values.base) throw new Error('缺少 --base');
   const type = (values.type ?? 'openai') as ProviderConfig['type'];
-  if (type !== 'openai' && type !== 'anthropic') {
-    throw new Error(`--type 只能是 openai 或 anthropic，收到 ${type}`);
+  if (type !== 'openai' && type !== 'anthropic' && type !== 'responses') {
+    throw new Error(`--type 只能是 openai | anthropic | responses，收到 ${type}`);
   }
 
   const headers: Record<string, string> = {};
@@ -422,6 +423,7 @@ function providerAdd(args: string[]): number {
   if (values.rpm) prov.rpm = positiveInt(values.rpm, 'rpm');
   if (values.concurrency) prov.concurrency = positiveInt(values.concurrency, 'concurrency');
   if (values.version) prov.anthropicVersion = values.version;
+  if (values['responses-path']) prov.responsesPath = values['responses-path'];
   if (Object.keys(headers).length > 0) prov.headers = headers;
   if (values['no-stream-usage']) prov.streamUsage = false;
   if (values.note) prov.note = values.note;

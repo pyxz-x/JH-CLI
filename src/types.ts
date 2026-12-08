@@ -15,8 +15,21 @@
  * 线上协议
  * ------------------------------------------------------------------ */
 
-/** 网关两侧可能说的方言。 */
+/** 客户端侧的方言（入口）。 */
 export type WireProtocol = 'openai' | 'anthropic';
+
+/**
+ * 上游侧的方言。
+ *
+ * openai    = OpenAI 的 Chat Completions（`/v1/chat/completions`），中转站的主流
+ * anthropic = Anthropic Messages（`/v1/messages`）
+ * responses = OpenAI 的 Responses API（`/v1/responses`）
+ *
+ * 单列 responses 是因为它**不是** chat 的小改：请求体（input 条目 vs messages）、
+ * 工具定义（扁平 vs 嵌套 function）、流式事件（语义事件 vs delta 分片）全都不同。
+ * 有些上游已经停用了 chat/completions，只留 responses。
+ */
+export type ProviderType = 'openai' | 'anthropic' | 'responses';
 
 /* ------------------------------------------------------------------ *
  * 配置模型  (~/.juhe/config.json)
@@ -31,7 +44,7 @@ export interface ProviderConfig {
   /** 唯一 id，也是 `provider:model` 显式路由里用的名字。 */
   id: string;
   /** 上游说哪种方言。 */
-  type: WireProtocol;
+  type: ProviderType;
   /** 例如 `https://api.deepseek.com/v1`（可含路径，尾部斜杠会被规范化）。 */
   baseUrl: string;
   /**
@@ -43,6 +56,11 @@ export interface ProviderConfig {
   authStyle?: 'bearer' | 'x-api-key' | 'none';
   /** 额外请求头（部分中转站需要自定义 UA 或渠道标识）。 */
   headers?: Record<string, string>;
+  /**
+   * responses 方言专属：该站实际挂在哪个路径。
+   * 少数中转站把 Responses 挂在 `/v1/responses` 之外，默认就是它。
+   */
+  responsesPath?: string;
   /** 覆盖默认 anthropic-version。 */
   anthropicVersion?: string;
   /** 流式时是否让上游附带 usage（stream_options.include_usage）。默认 true。 */

@@ -28,6 +28,7 @@ import {
   configWarnings,
   expandEnv,
   loadConfig,
+  resolvedProvider,
   saveConfig,
   validateConfig,
 } from './config.ts';
@@ -45,7 +46,14 @@ import {
   type AttemptResult,
 } from './router.ts';
 import { adapterForPath } from './adapters/index.ts';
-import { handleAdmin, staticAsset, uiPage, type AdminApi, type AdminSnapshot } from './web.ts';
+import {
+  handleAdmin,
+  staticAsset,
+  uiPage,
+  type AdminApi,
+  type AdminSnapshot,
+  type TestOutcome,
+} from './web.ts';
 import { probeAll } from './probe.ts';
 import {
   errorResponse,
@@ -217,6 +225,255 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   // listen 之后才知道真实端口（port=0 时尤其重要），先给个占位。
   let boundAddress = { host, port };
 
+  /* ---------------- 「这个站能不能出这个模型」实测 ---------------- */
+
+  /** 实测统一走 chat/completions 入口，于是三种上游方言都会被真实转一遍。 */
+  const TEST_PATH = '/v1/chat/completions';
+
+  /** 读流的前若干字节，直到满足条件 / 超时 / 到达上限。 */
+  async function readHead(
+    stream: ReadableStream<Uint8Array>,
+    done: (text: string) => boolean,
+    maxBytes = 8192,
+    maxMs = 10_000,
+  ): Promise<string> {
+    const reader = stream.getReader();
+    const dec = new TextDecoder();
+    let out = '';
+    const deadline = Date.now() + maxMs;
+    try {
+      while (out.length < maxBytes && Date.now() < deadline) {
+        const { done: eof, value } = await reader.read();
+        if (eof) break;
+        out += dec.decode(value, { stream: true });
+        if (done(out)) break;
+      }
+    } catch {
+      /* 断流也要把已收到的内容留下 */
+    } finally {
+      reader.cancel().catch(() => undefined);
+    }
+    return out;
+  }
+
+  /**
+   * 把一段 chat 方言的 SSE 文本里所有内容分片拼起来。
+   *
+   * 只取第一段是不够的 —— 上游常常把一句话切成好几段推，只显示首段
+   * 会让人以为它只吐了一个词。
+   */
+  function collectChatText(sseText: string): string {
+    const parts: string[] = [];
+    for (const block of sseText.split('\n\n')) {
+      for (const line of block.split('\n')) {
+        if (!line.startsWith('data:')) continue;
+        const raw = line.slice(5).trim();
+        if (raw === '' || raw === '[DONE]') continue;
+        try {
+          const obj = JSON.parse(raw) as {
+            choices?: Array<{ delta?: { content?: unknown } }>;
+          };
+          const c = obj.choices?.[0]?.delta?.content;
+          if (typeof c === 'string' && c.length > 0) parts.push(c);
+        } catch {
+          /* 分片本身不完整，跳过 */
+        }
+      }
+    }
+    return parts.join('');
+  }
+
+  async function testCandidate(req: {
+    provider: string;
+    model: string;
+    stream?: boolean;
+  }): Promise<TestOutcome> {
+    const t0 = Date.now();
+    const stream = req.stream === true;
+    const raw = cfg.providers.find((p) => p.id === req.provider);
+    if (!raw) {
+      return {
+        provider: req.provider,
+        model: req.model,
+        ok: false,
+        ms: 0,
+        error: `没有这个上游：${req.provider}`,
+      };
+    }
+    if (raw.enabled === false) {
+      return {
+        provider: req.provider,
+        model: req.model,
+        ok: false,
+        ms: 0,
+        error: '这个上游已被停用',
+      };
+    }
+
+    const provider = resolvedProvider(raw);
+    const adapter = adapterForPath(TEST_PATH);
+    const finish = (o: TestOutcome): TestOutcome => {
+      log.request({
+        ts: t0,
+        path: '/api/test',
+        alias: req.model,
+        provider: o.provider,
+        model: o.model,
+        status: o.ok ? (o.status ?? 200) : (o.status ?? 0),
+        ms: o.ms,
+        stream,
+        attempts: 1,
+        ...(o.usage ? { usage: o.usage } : {}),
+        ...(o.error ? { error: o.error } : {}),
+      });
+      return o;
+    };
+
+    if (!adapter) {
+      return finish({ provider: provider.id, model: req.model, ok: false, ms: 0, error: '没有可用适配器' });
+    }
+
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), provider.timeoutMs ?? cfg.defaults.timeoutMs);
+
+    try {
+      const built = adapter.build({
+        protocol: 'openai',
+        path: TEST_PATH,
+        method: 'POST',
+        // 最小但合法的请求：只要能吐出一个 token 就算通
+        body: {
+          model: req.model,
+          messages: [{ role: 'user', content: 'ping' }],
+          max_tokens: 16,
+          stream,
+        },
+        headers: new Headers(),
+        stream,
+        provider,
+        model: req.model,
+        signal: ctl.signal,
+      });
+
+      const res = await fetch(built.url, {
+        method: built.method,
+        headers: built.headers,
+        body: built.body,
+        signal: ctl.signal,
+      });
+
+      const ct = res.headers.get('content-type') ?? '';
+      // 中转站挂掉时最常见的表现：200 + HTML 错误页
+      if (/text\/html/i.test(ct)) {
+        await res.body?.cancel().catch(() => undefined);
+        return finish({
+          provider: provider.id,
+          model: req.model,
+          ok: false,
+          status: res.status,
+          ms: Date.now() - t0,
+          error: redact('上游返回了 HTML 而不是 JSON/SSE（中转站可能已宕机或欠费）'),
+        });
+      }
+
+      const wrapped = await adapter.wrap(res, {
+        protocol: 'openai',
+        path: TEST_PATH,
+        stream,
+        provider,
+        alias: req.model,
+        model: req.model,
+      });
+      const status = wrapped.status;
+      const wct = wrapped.headers.get('content-type') ?? '';
+
+      if (status < 200 || status >= 300) {
+        const text = await wrapped.text().catch(() => '');
+        const msg = extractUpstreamMessage(status, text, wct);
+        return finish({
+          provider: provider.id,
+          model: req.model,
+          ok: false,
+          status,
+          ms: Date.now() - t0,
+          error: redact(msg),
+        });
+      }
+
+      if (stream) {
+        if (!wrapped.body) {
+          return finish({ provider: provider.id, model: req.model, ok: false, status, ms: Date.now() - t0, error: '上游返回了空响应体' });
+        }
+        if (!/text\/event-stream/i.test(wct)) {
+          const text = await wrapped.text().catch(() => '');
+          return finish({
+            provider: provider.id,
+            model: req.model,
+            ok: false,
+            status,
+            ms: Date.now() - t0,
+            error: redact(`请求了流式但上游回的是「${wct || '未知类型'}」：${text.trim().slice(0, 120)}`),
+          });
+        }
+        // 一直读到收尾或上限，好把完整的一段话拼出来
+        const head = await readHead(wrapped.body, (t) => t.includes('[DONE]'), 4096, 10_000);
+        if (!/data:/.test(head)) {
+          return finish({ provider: provider.id, model: req.model, ok: false, status, ms: Date.now() - t0, error: '流里有 data: 但没有任何分片' });
+        }
+        const text = collectChatText(head);
+        return finish({
+          provider: provider.id,
+          model: req.model,
+          ok: true,
+          status,
+          ms: Date.now() - t0,
+          sample: text ? redact(text).slice(0, 160) : '(流已建立，但没有产出文本)',
+        });
+      }
+
+      const text = await wrapped.text().catch(() => '');
+      const parsed = safeJson(text);
+      if (parsed === undefined) {
+        return finish({
+          provider: provider.id,
+          model: req.model,
+          ok: false,
+          status,
+          ms: Date.now() - t0,
+          error: redact(`上游返回了非 JSON 内容（${wct || '未知类型'}）：${text.trim().slice(0, 120)}`),
+        });
+      }
+      const inBody = errorMessageFromJson(parsed);
+      if (inBody) {
+        return finish({ provider: provider.id, model: req.model, ok: false, status, ms: Date.now() - t0, error: redact(`HTTP 200 但体内是错误：${inBody}`) });
+      }
+
+      const obj = parsed as {
+        choices?: Array<{ message?: { content?: unknown } }>;
+        usage?: unknown;
+      };
+      const content = obj.choices?.[0]?.message?.content;
+      const sample = typeof content === 'string' ? content : '';
+      const usage = usageFromJson('openai', parsed);
+
+      return finish({
+        provider: provider.id,
+        model: req.model,
+        ok: true,
+        status,
+        ms: Date.now() - t0,
+        sample: redact(sample).slice(0, 120) || '(成功，但内容为空)',
+        ...(usage ? { usage } : {}),
+      });
+    } catch (e) {
+      const ms = Date.now() - t0;
+      const why = ctl.signal.aborted ? '超时' : describeFetchError(e);
+      return finish({ provider: provider.id, model: req.model, ok: false, ms, error: redact(why) });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   const adminApi: AdminApi = {
     getConfig: () => cfg,
     applyConfig,
@@ -226,6 +483,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       bind: { host: boundAddress.address, port: boundAddress.port },
     }),
     probe: (only) => probeAll(cfg.providers, only, redact),
+    test: testCandidate,
     logs: (n) => readRequestLogs(7).slice(-n),
   };
 

@@ -782,6 +782,94 @@ test('路由候选保留各自的上游（不能被统一写成第一个上游�
   }
 });
 
+test('POST /api/test：逐个实测候选 —— 成功的给内容样本，失败的给上游原话', async () => {
+  const h = await bringUp();
+  try {
+    await h.call('POST', '/api/providers', {
+      id: 'ok',
+      type: 'openai',
+      baseUrl: `${h.mock.url}/v1`,
+      apiKey: 'sk-ok',
+    });
+    await h.call('POST', '/api/providers', {
+      id: 'denied',
+      type: 'openai',
+      baseUrl: `${h.mock.url}/v1`,
+      apiKey: 'sk-denied',
+    });
+    await h.call('PUT', '/api/routes', {
+      alias: 'm1',
+      strategy: 'priority',
+      targets: [
+        { provider: 'ok', model: 'mock-echo' },
+        { provider: 'denied', model: 'mock-groupdenied' },
+      ],
+    });
+
+    const res = await h.call('POST', '/api/test', { alias: 'm1' });
+    assert.equal(res.status, 200, res.text);
+    const [a, b] = res.json.results;
+    assert.equal(res.json.results.length, 2, '每个候选都要实测一次');
+
+    assert.equal(a.provider, 'ok');
+    assert.equal(a.ok, true);
+    assert.equal(a.status, 200);
+    assert.match(a.sample, /echo: ping/, '成功时必须带回内容样本，光看 200 不算数');
+    assert.ok(a.ms >= 0);
+
+    assert.equal(b.provider, 'denied');
+    assert.equal(b.ok, false);
+    assert.equal(b.status, 400);
+    assert.match(b.error, /本分组不支持模型/, '失败时必须把上游原话带回来');
+
+    // 指定「站 + 模型」：回答「这个站到底能不能出这个模型」
+    const single = await h.call('POST', '/api/test', { provider: 'ok', model: 'mock-echo' });
+    assert.equal(single.status, 200);
+    assert.equal(single.json.results.length, 1);
+    assert.equal(single.json.results[0].ok, true);
+
+    // 流式实测也要能拼出完整样本
+    const streamed = await h.call('POST', '/api/test', { provider: 'ok', model: 'mock-echo', stream: true });
+    assert.equal(streamed.json.results[0].ok, true, streamed.text);
+    assert.match(streamed.json.results[0].sample, /echo: ping/);
+
+    // 参数不全 / 未知别名
+    assert.equal((await h.call('POST', '/api/test', {})).status, 400);
+    assert.equal((await h.call('POST', '/api/test', { alias: 'nope' })).status, 404);
+  } finally {
+    await h.close();
+  }
+});
+
+test('POST /api/test 是实测，不写进配置也不该打开熔断', async () => {
+  const h = await bringUp();
+  try {
+    await h.call('POST', '/api/providers', {
+      id: 'flaky',
+      type: 'openai',
+      baseUrl: `${h.mock.url}/v1`,
+      apiKey: 'sk-f',
+      rpm: undefined,
+    });
+    const before = readConfig();
+
+    // 连测三次必然失败的组合：如果实测走了熔断计数，这里会把站踢下线
+    for (let i = 0; i < 3; i += 1) {
+      const r = await h.call('POST', '/api/test', { provider: 'flaky', model: 'mock-groupdenied' });
+      assert.equal(r.json.results[0].ok, false);
+    }
+
+    assert.deepEqual(readConfig(), before, '实测不得改动配置');
+    const limiters = h.server.snapshot().limiters.flaky;
+    if (limiters) {
+      assert.equal(limiters.breaker.state, 'closed', '「测试」不该把站测进熔断');
+      assert.equal(limiters.breaker.failures, 0);
+    }
+  } finally {
+    await h.close();
+  }
+});
+
 /* ------------------------------------------------------------------ *
  * 端到端：面板改完，网关立刻按新配置服务
  * ------------------------------------------------------------------ */

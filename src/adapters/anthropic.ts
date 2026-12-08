@@ -11,6 +11,12 @@ import {
   openAIToAnthropicStream,
 } from '../convert/anthropic-openai.ts';
 import {
+  chatToResponsesRequest,
+  responsesErrorToChat,
+  responsesToChatResponse,
+  responsesToChatStream,
+} from '../convert/responses-openai.ts';
+import {
   errorResponse,
   extractUpstreamMessage,
   jsonResponse,
@@ -83,6 +89,21 @@ export const anthropicAdapter: Adapter = {
   },
 
   build(ctx: BuildContext): BuiltRequest {
+    if (ctx.provider.type === 'responses') {
+      // 两跳：anthropic → chat → responses。
+      // 复用手写并已测过的 anthropic↔chat 转换，比为 responses 再写一套
+      // anthropic 直转要安全得多。
+      const body = chatToResponsesRequest(anthropicToOpenAIRequest(ctx.body));
+      body.model = ctx.model;
+      if (ctx.stream) body.stream = true;
+      return {
+        url: joinUrl(ctx.provider.baseUrl, ctx.provider.responsesPath ?? '/v1/responses'),
+        method: 'POST',
+        headers: upstreamHeaders(ctx.provider, ctx.headers, { json: true, stream: ctx.stream }),
+        body: JSON.stringify(body),
+      };
+    }
+
     if (ctx.provider.type === 'openai') {
       const body = anthropicToOpenAIRequest(ctx.body);
       body.model = ctx.model;
@@ -111,9 +132,61 @@ export const anthropicAdapter: Adapter = {
 
   wrap(res: Response, ctx: WrapContext): Response | Promise<Response> {
     if (ctx.provider.type === ctx.protocol) return res; // identity → 字节透传
+    if (ctx.provider.type === 'responses') return fromResponses(res, ctx);
     return toAnthropicDialect(res, ctx);
   },
 };
+
+/** responses 响应 → anthropic。同样是两跳：responses → chat → anthropic。 */
+async function fromResponses(res: Response, ctx: WrapContext): Promise<Response> {
+  const ct = res.headers.get('content-type') ?? '';
+
+  if (res.status >= 400) {
+    const text = await res.text().catch(() => '');
+    const parsed = safeJson(text);
+    const chatErr = responsesErrorToChat(res.status, parsed === undefined ? text : parsed);
+    return jsonResponse(openAIToAnthropicError(res.status, chatErr), res.status);
+  }
+
+  if (ctx.stream) {
+    if (res.body && ct.includes('text/event-stream')) {
+      const chat = responsesToChatStream(res.body, { model: ctx.model });
+      return new Response(openAIToAnthropicStream(chat, { model: ctx.model }), {
+        status: 200,
+        headers: sseHeaders('anthropic'),
+      });
+    }
+    const text = await res.text().catch(() => '');
+    const json = safeJson(text);
+    if (json === undefined) {
+      return errorResponse(
+        502,
+        `上游返回了非预期内容（${ct || 'unknown content-type'}）：${text.trim().slice(0, 200)}`,
+        'anthropic',
+      );
+    }
+    const chat = responsesToChatResponse(json, { model: ctx.model });
+    return new Response(synthesizeAnthropicSse(openAIToAnthropicResponse(chat, { model: ctx.model })), {
+      status: 200,
+      headers: sseHeaders('anthropic'),
+    });
+  }
+
+  const text = await res.text().catch(() => '');
+  const json = safeJson(text);
+  if (json === undefined) {
+    return errorResponse(
+      502,
+      `上游返回了非 JSON 内容（${ct || 'unknown content-type'}）：${text.trim().slice(0, 200)}`,
+      'anthropic',
+    );
+  }
+  return jsonResponse(
+    openAIToAnthropicResponse(responsesToChatResponse(json, { model: ctx.model }), {
+      model: ctx.model,
+    }),
+  );
+}
 
 async function toAnthropicDialect(res: Response, ctx: WrapContext): Promise<Response> {
   const ct = res.headers.get('content-type') ?? '';

@@ -39,6 +39,7 @@ import {
 } from './config.ts';
 import { jsonResponse, VERSION } from './adapters/shared.ts';
 import { probeAll, probeProvider, type ProbeResult } from './probe.ts';
+import { resolveCandidates } from './router.ts';
 import type { ProviderStat, RequestLog, StatsSnapshot } from './log.ts';
 
 /** 浏览器提交这个哨兵值 = 「密钥不动」。 */
@@ -60,6 +61,20 @@ export type AdminSnapshot = StatsSnapshot & {
   bind?: { host: string; port: number };
 };
 
+/** 一次「这个站能不能出这个模型」的实测结果。 */
+export interface TestOutcome {
+  provider: string;
+  model: string;
+  ok: boolean;
+  status?: number;
+  ms: number;
+  /** 成功时截取的输出片段，让人确认「真的出内容了」而不只是 200。 */
+  sample?: string;
+  /** 失败原因（已脱敏）。 */
+  error?: string;
+  usage?: { inputTokens?: number; outputTokens?: number };
+}
+
 export interface AdminApi {
   /** 当前生效的配置（热重载后的）。 */
   getConfig(): Config;
@@ -68,6 +83,8 @@ export interface AdminApi {
   /** 运行期快照：日志统计 + 限流器/熔断器状态。 */
   snapshot(): AdminSnapshot;
   probe(only?: string[]): Promise<ProbeResult[]>;
+  /** 对一个「上游 + 模型」发一次真实的最小请求，回报能不能用。 */
+  test(req: { provider: string; model: string; stream?: boolean }): Promise<TestOutcome>;
   logs(n: number): RequestLog[];
 }
 
@@ -130,6 +147,31 @@ export async function handleAdmin(req: AdminRequest): Promise<Response> {
       const only =
         typeof body?.id === 'string' && body.id ? [body.id] : undefined;
       return jsonResponse({ results: await api.probe(only) });
+    }
+
+    case 'test': {
+      if (method !== 'POST') return methodNotAllowed(method, path);
+      const stream = body?.stream === true;
+      const providerId = typeof body?.provider === 'string' ? body.provider : undefined;
+      const model = typeof body?.model === 'string' ? body.model.trim() : undefined;
+      const alias = typeof body?.alias === 'string' ? body.alias.trim() : undefined;
+
+      // ① 指定「站 + 模型」：回答「这个站到底能不能出这个模型」
+      if (providerId && model) {
+        return jsonResponse({ ok: true, results: [await api.test({ provider: providerId, model, stream })] });
+      }
+
+      // ② 只给别名：按候选顺序挨个实测，回答「这条路由现在靠谁撑着」
+      if (!alias) return fail('需要 provider+model，或者 alias');
+      const cands = resolveCandidates(api.getConfig(), alias);
+      if (!cands || cands.length === 0) return notFound(`未知模型 '${alias}'`);
+
+      const results: TestOutcome[] = [];
+      // 串行而不是并发：一是别同时打一批站，二是顺序本身有意义（谁先能用）
+      for (const c of cands) {
+        results.push(await api.test({ provider: c.provider.id, model: c.model, stream }));
+      }
+      return jsonResponse({ ok: results.some((r) => r.ok), results });
     }
 
     case 'providers':
@@ -270,6 +312,7 @@ export function buildState(api: AdminApi): unknown {
         hasKey: info.hasKey,
         keyDisplay: info.keyDisplay,
         authStyle: p.authStyle ?? null,
+        responsesPath: p.responsesPath ?? null,
         headers: p.headers ?? null,
         models: p.models ?? [],
         enabled: p.enabled !== false,
@@ -468,8 +511,8 @@ export function readProviderInput(
   else if (!/^[A-Za-z0-9._-]+$/.test(id)) errors.push(`id '${id}' 只能包含字母、数字与 . _ -`);
 
   const typeRaw = 'type' in o ? o.type : existing?.type;
-  if (typeRaw !== 'openai' && typeRaw !== 'anthropic') {
-    errors.push("type 只能是 'openai' 或 'anthropic'");
+  if (typeRaw !== 'openai' && typeRaw !== 'anthropic' && typeRaw !== 'responses') {
+    errors.push("type 只能是 'openai' | 'anthropic' | 'responses'");
   }
 
   const baseUrlRaw = takeString(o, 'baseUrl', errors, existing?.baseUrl);
@@ -500,6 +543,7 @@ export function readProviderInput(
   const timeoutMs = takeInt(o, 'timeoutMs', errors, existing?.timeoutMs);
   const streamUsage = takeBool(o, 'streamUsage', errors, existing?.streamUsage);
   const anthropicVersion = takeString(o, 'anthropicVersion', errors, existing?.anthropicVersion);
+  const responsesPath = takeString(o, 'responsesPath', errors, existing?.responsesPath);
   const note = takeString(o, 'note', errors, existing?.note);
 
   if (errors.length > 0) return { errors };
@@ -519,6 +563,7 @@ export function readProviderInput(
   if (timeoutMs !== undefined) value.timeoutMs = timeoutMs;
   if (streamUsage !== undefined) value.streamUsage = streamUsage;
   if (anthropicVersion) value.anthropicVersion = anthropicVersion;
+  if (responsesPath) value.responsesPath = responsesPath;
   if (note) value.note = note;
   return { value, errors: [] };
 }

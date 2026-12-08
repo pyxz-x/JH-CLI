@@ -158,6 +158,11 @@ details .body{display:grid;gap:11px;padding-top:11px}
 .failrow .fl.skip:before{content:'⏭ ';color:var(--warn)}
 .failrow .fl.ok:before{content:'✔ ';color:var(--ok)}
 button.exp{background:none;border:0;color:var(--accent);cursor:pointer;padding:0 4px;font-size:12px}
+/* ---------- 路由实测 ---------- */
+.rtest{border-top:1px solid var(--line);padding:8px 13px;display:grid;gap:3px;background:#131720}
+.rtest .fl{font-family:var(--mono);font-size:12px;line-height:1.8;color:var(--dim)}
+.rtest .fl.ok:before{content:'✔ ';color:var(--ok)}
+.rtest .fl.bad:before{content:'✖ ';color:var(--err)}
 /* ---------- 一键聚合 ---------- */
 .agg{border:1px solid var(--line);border-radius:10px;background:var(--panel);margin-bottom:12px}
 .agg>summary{padding:9px 13px;cursor:pointer;font-size:13px}
@@ -215,6 +220,7 @@ const TABS = [['provider', '上游'], ['route', '路由'], ['key', '密钥'], ['
 let S = null;          // GET /api/state
 let TAB = 'provider';
 let PROBE = {};        // id -> 探活结果
+let TESTS = {};        // alias -> { loading?, results?, error? }
 let POLL = null;
 
 /* ---------------- 网络 ---------------- */
@@ -538,6 +544,32 @@ function renderAggregation() {
     + '<div class="aggl">' + rows + '</div></details>';
 }
 
+/** 一条路由的实测结果：每个候选单独一行，回答「这个站到底能不能出这个模型」。 */
+function renderRouteTest(alias) {
+  const t = TESTS[alias];
+  if (!t) return '';
+  if (t.loading) return '<div class="rtest"><span class="hint">正在逐个实测候选（每个都会发一次最小的真实请求）…</span></div>';
+  if (t.error) return '<div class="rtest"><span class="fl bad">' + esc(t.error) + '</span></div>';
+
+  const results = t.results || [];
+  const okCount = results.filter((r) => r.ok).length;
+  const head = results.length === 0
+    ? '<span class="hint">没有候选</span>'
+    : okCount === results.length
+      ? '<span class="fl ok" style="color:var(--ok)">' + okCount + '/' + results.length + ' 个候选可用</span>'
+      : '<span class="fl bad" style="color:var(--err)">' + okCount + '/' + results.length + ' 个候选可用</span>';
+
+  const lines = results.map((r) => {
+    const where = r.model && r.model !== alias ? r.provider + '/' + r.model : r.provider;
+    const detail = r.ok
+      ? (r.status || 200) + '  ' + dur(r.ms) + (r.sample ? '  ' + esc(r.sample) : '')
+      : (r.status || '—') + '  ' + dur(r.ms) + '  ' + esc(r.error || '');
+    return '<span class="fl ' + (r.ok ? 'ok' : 'bad') + '">' + esc(where) + '  ' + detail + '</span>';
+  }).join('');
+
+  return '<div class="rtest">' + head + lines + '</div>';
+}
+
 function renderRoutes(banners) {
   const uniq = [...new Set(S.providers.map((p) => p.id))];
   const blocks = S.routes.map((r) => {
@@ -550,9 +582,11 @@ function renderRoutes(banners) {
       + '<span class="badge">' + (r.strategy === 'priority' ? '按顺序' : '加权分摊') + '</span>'
       + '<span class="chain">' + chain + '</span>'
       + '<span class="spacer"></span>'
+      + '<button class="link" data-act="rtest" data-alias="' + esc(r.alias) + '">测试</button>'
       + '<button class="link" data-act="redit" data-alias="' + esc(r.alias) + '">编辑</button>'
       + '<button class="link danger" data-act="rdel" data-alias="' + esc(r.alias) + '">删除</button>'
-      + '</div>';
+      + '</div>'
+      + renderRouteTest(r.alias);
   }).join('');
 
   $('[data-view=route]').innerHTML = banner(banners)
@@ -692,6 +726,7 @@ function providerForm(p, mode) {
     + '<label class="fit"><span>方言</span><select name="type">'
     + '<option value="openai"' + (pv.type === 'anthropic' ? '' : ' selected') + '>openai（中转站/OpenAI 兼容）</option>'
     + '<option value="anthropic"' + (pv.type === 'anthropic' ? ' selected' : '') + '>anthropic（Claude 官方）</option>'
+    + '<option value="responses"' + (pv.type === 'responses' ? ' selected' : '') + '>responses（Responses API）</option>'
     + '</select></label></div>'
     + F('baseUrl', 'Base URL', pv.baseUrl, { placeholder: 'https://relay.example.com/v1', mono: true, hint: '写不写 /v1 都行' })
     + F('apiKey', '上游密钥', '', { mono: true, placeholder: keyHint })
@@ -711,6 +746,11 @@ function providerForm(p, mode) {
     + F('concurrency', '并发上限', pv.concurrency ?? '', { type: 'number', placeholder: '留空 = 默认 ' + (S ? S.defaults.concurrency : 8) })
     + F('timeoutMs', '超时 ms', pv.timeoutMs ?? '', { type: 'number', placeholder: '留空 = 默认' })
     + '</div>'
+    + F('responsesPath', 'responses 路径', pv.responsesPath ?? '', {
+        mono: true,
+        placeholder: '/v1/responses',
+        hint: '仅 responses 方言用；留空即默认',
+      })
     + F('headers', '额外请求头（JSON）', pv.headers ? JSON.stringify(pv.headers) : '', { placeholder: '{"X-Channel":"vip"}' })
     + '<div class="chk"><input type="checkbox" name="enabled" id="en"' + (pv.enabled === false ? '' : ' checked')
       + '><label for="en" style="color:inherit">启用</label></div>'
@@ -728,6 +768,8 @@ function readProvider(form, keepKey) {
   if (models) o.models = models.split(',').map((s) => s.trim()).filter(Boolean);
   const style = val(form, 'authStyle');
   if (style) o.authStyle = style;
+  const rp = val(form, 'responsesPath');
+  if (rp) o.responsesPath = rp;
   // 数字三项三态：填值 = 覆盖；留空 = 显式 null = 恢复默认（后端把 null 当清空）；
   // 缺省字段则保持原值 —— 后端 readProviderInput 就是这么分工的。
   for (const f of ['rpm', 'concurrency', 'timeoutMs']) {
@@ -873,6 +915,7 @@ function openRoute(r, providers, prefill) {
     });
     if (list.some((t) => !t.model)) throw new Error('每个候选都要填模型名');
     await api('PUT', '/api/routes', { alias, strategy: val(f, 'strategy'), targets: list });
+    delete TESTS[alias];   // 候选变了，旧的实测结果不再可信
     toast('已保存路由 ' + alias);
     closeModal();
     await refresh();
@@ -1012,6 +1055,18 @@ document.addEventListener('click', async (ev) => {
     }
     if (act === 'radd') return openRoute(null, S.providers.filter((p) => p.enabled));
     if (act === 'redit') return openRoute(S.routes.find((r) => r.alias === el.dataset.alias), S.providers.filter((p) => p.enabled));
+    if (act === 'rtest') {
+      const alias = el.dataset.alias;
+      TESTS[alias] = { loading: true };
+      render();
+      try {
+        const r = await api('POST', '/api/test', { alias });
+        TESTS[alias] = { results: r.results };
+      } catch (e) {
+        TESTS[alias] = { error: e instanceof Error ? e.message : String(e) };
+      }
+      return render();
+    }
     if (act === 'rdel') {
       const a = el.dataset.alias;
       if (!confirm('删除路由 ' + a + '？')) return;

@@ -61,6 +61,7 @@ const MODELS = [
   'mock-echokey',
   'mock-groupdenied',
   'mock-noendpoint',
+  'mock-resp',
   'mock-badrequest',
 ];
 
@@ -237,6 +238,19 @@ function lastUserText(body) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (m && m.role === 'user') return textFromContent(m.content);
+  }
+  return '';
+}
+
+/** 从 Responses 形状的请求里取最后一条 user 文本。 */
+function responsesInputText(body) {
+  const input = body && typeof body === 'object' ? body.input : undefined;
+  if (typeof input === 'string') return input;
+  if (!Array.isArray(input)) return '';
+  for (let i = input.length - 1; i >= 0; i -= 1) {
+    const item = input[i];
+    if (!item || typeof item !== 'object') continue;
+    if (item.type === 'message' && item.role === 'user') return textFromContent(item.content);
   }
   return '';
 }
@@ -432,6 +446,96 @@ function openaiStream(req, res, model, body, tool, badstream) {
 /* ------------------------------------------------------------------ *
  * Anthropic 方言
  * ------------------------------------------------------------------ */
+
+function responsesResponse(model, body, tool) {
+  const text = `echo: ${responsesInputText(body)}`;
+  const output = tool
+    ? [
+        {
+          type: 'function_call',
+          call_id: 'call_mock',
+          name: firstToolName(body),
+          arguments: '{"ok":true}',
+        },
+      ]
+    : [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] }];
+  return {
+    id: 'resp_mock',
+    object: 'response',
+    created_at: Math.floor(Date.now() / 1000),
+    model,
+    status: 'completed',
+    output,
+    usage: {
+      input_tokens: INPUT_TOKENS,
+      output_tokens: OUTPUT_TOKENS,
+      total_tokens: INPUT_TOKENS + OUTPUT_TOKENS,
+    },
+  };
+}
+
+function responsesStream(req, res, model, body, tool, badstream) {
+  startSse(res);
+  const text = `echo: ${responsesInputText(body)}`;
+  const send = (type, extra) =>
+    writeSse(res, type, { type, sequence_number: 0, ...extra });
+
+  send('response.created', {
+    response: { id: 'resp_mock', model, status: 'in_progress' },
+  });
+
+  if (tool) {
+    send('response.output_item.added', {
+      output_index: 0,
+      item: { type: 'function_call', call_id: 'call_mock', name: firstToolName(body), arguments: '' },
+    });
+    send('response.function_call_arguments.delta', { output_index: 0, item_id: 'fc_0', delta: '{"ok":' });
+    if (badstream) {
+      writeSse(res, 'response.function_call_arguments.delta', {
+        type: 'response.function_call_arguments.delta',
+        output_index: 0,
+        item_id: 'fc_0',
+        delta: 'true}',
+      }, () => res.socket?.destroy());
+      return;
+    }
+    send('response.function_call_arguments.delta', { output_index: 0, item_id: 'fc_0', delta: 'true}' });
+  } else {
+    send('response.output_item.added', {
+      output_index: 0,
+      item: { type: 'message', role: 'assistant', content: [] },
+    });
+    send('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'echo: ' });
+    const rest = text.slice('echo: '.length);
+    if (badstream) {
+      writeSse(res, 'response.output_text.delta', {
+        type: 'response.output_text.delta',
+        output_index: 0,
+        content_index: 0,
+        delta: rest,
+      }, () => res.socket?.destroy());
+      return;
+    }
+    if (rest) {
+      send('response.output_text.delta', { output_index: 0, content_index: 0, delta: rest });
+    }
+  }
+
+  send('response.completed', {
+    response: {
+      id: 'resp_mock',
+      model,
+      status: 'completed',
+      output: [],
+      usage: {
+        input_tokens: INPUT_TOKENS,
+        output_tokens: OUTPUT_TOKENS,
+        total_tokens: INPUT_TOKENS + OUTPUT_TOKENS,
+      },
+    },
+  });
+  res.end();
+}
 
 function anthropicResponse(model, body, tool) {
   const text = echoText(body);
@@ -669,6 +773,12 @@ async function handle(req, res, requests) {
   if (path === '/v1/chat/completions') {
     if (stream) openaiStream(req, res, model, body, tool, fault === 'badstream');
     else sendJson(res, 200, openaiResponse(model, body, tool));
+    return;
+  }
+
+  if (path === '/v1/responses') {
+    if (stream) responsesStream(req, res, model, body, tool, fault === 'badstream');
+    else sendJson(res, 200, responsesResponse(model, body, tool));
     return;
   }
 
