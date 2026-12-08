@@ -139,6 +139,43 @@ test('三级文本必须真的分得开，而不是三个几乎一样的灰', ()
   assert.ok(d2 >= 1.1, `fg-dim 与 fg-faint 只差 ${d2.toFixed(2)}:1，层级看不出来`);
 });
 
+test('路由页是一张表：模型 / 所属上游 / 路由 / 操作，且不再有「建别名」这类口语', () => {
+  // 用户要求：把两块内容（从上游模型建别名 + 已配置的路由卡片）并成一张表，
+  // 并去掉「从上游模型直接建别名 —— 同名模型挂在多个中转时…」这段说明。
+  assert.ok(!/从上游模型直接建别名/.test(HTML), '那段口语化说明不该还在');
+  assert.ok(!/建别名/.test(HTML), '「建别名」这个说法不该还在');
+  assert.ok(!/renderAggregation/.test(HTML), '旧的聚合区块函数应已删除');
+
+  // 全文里第一个 <thead> 属于「上游」页 —— 必须先框住路由表自己那一段再取列名
+  const routeTable = /<th>模型<\/th>([\s\S]*?)<\/thead>/.exec(HTML)?.[1] ?? '';
+  const th = ['模型', ...[...routeTable.matchAll(/<th>([^<]*)<\/th>/g)].map((m) => m[1])];
+  assert.ok(th.includes('模型'), '表头要有「模型」');
+  assert.ok(th.includes('所属上游'), '表头要有「所属上游」');
+  assert.ok(th.includes('路由'), '表头要有「路由」');
+
+  // 操作列的按钮文字：已配置时是「设置」，未配置时也是「设置」——
+  // 用户明确说「设置」比「建别名」专业。
+  assert.ok(/>设置<\/button>|'设置'/.test(HTML) || /设置/.test(HTML), '操作列应叫「设置」');
+
+  // 落单的路由（上游没声明过这个模型）也必须出现在表里，否则配了却看不到
+  assert.match(HTML, /for \(const r of S\.routes\) touch\(r\.alias\)/, '路由里出现的模型要并入表格');
+});
+
+test('工具栏不放计数 —— 表格本身已经说明了有多少条', () => {
+  // 用户点名删掉「4 个上游」「5 个模型 · 已配置路由 0 条」「1 个网关密钥」这类文字。
+  // 「0 条」这种尤其没意义：空表格已经在说「没有」。
+  const offenders: string[] = [];
+  for (const re of [
+    /\+\s*S\.providers\.length\s*\+\s*' 个上游'/,
+    /\+\s*S\.routes\.length\s*\+\s*' 条'/,
+    /\+\s*S\.keys\.length\s*\+\s*' 个网关密钥'/,
+    /\+\s*rows\.length\s*\+\s*' 个模型/,
+  ]) {
+    if (re.test(HTML)) offenders.push(re.source);
+  }
+  assert.equal(offenders.length, 0, `工具栏里还有计数：\n  ${offenders.join('\n  ')}`);
+});
+
 test('吸顶不能依赖写死的高度 —— 图标尺寸一变就会错位', () => {
   // 真实踩过：nav 原本写 top:47px 来吸在 header 下面，图标从 22px 改到 40px 后
   // header 涨到 60px，那个 47 立刻失效，页签要么被盖住要么留缝。

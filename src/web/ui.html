@@ -181,18 +181,12 @@ td.trunc{max-width:300px;overflow:hidden;text-overflow:ellipsis}
 .dot.bad{background:var(--err);box-shadow:0 0 0 3px var(--err-bg)}
 
 /* ---------- 路由 ---------- */
-.routes{display:grid;gap:var(--s2)}
-.route{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);
-  padding:10px 14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .route:hover{border-color:var(--border-strong)}
 .route .alias{font-weight:600;font-family:var(--mono);font-size:13.5px}
-.chain{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
-.tgt{font-family:var(--mono);font-size:12px;border:1px solid var(--border);background:var(--surface-2);
-  border-radius:var(--r-xs);padding:2px 8px;display:inline-flex;align-items:center;gap:5px}
-.tgt.fb{border-color:var(--warn-line);color:var(--warn);background:var(--warn-bg)}
-.tgt i{font-style:normal;color:var(--fg-dim);opacity:.9}
-.tgt.ban{border-color:var(--err-line);color:var(--err);background:var(--err-bg);text-decoration:line-through}
-.arrow{color:var(--fg-faint)}
+
+.route-tbl table{min-width:820px}
+.route-tbl td.model{font-family:var(--mono);font-size:13px}
+.owners{display:inline-flex;gap:5px;flex-wrap:wrap}
 
 /* ---------- 实测结果 ---------- */
 .rtest{border-top:1px solid var(--border);padding:9px 14px;display:grid;gap:3px;
@@ -210,17 +204,6 @@ button.exp{background:none;border:0;color:var(--accent);cursor:pointer;padding:0
 button.exp:hover{text-decoration:underline}
 
 /* ---------- 一键聚合 ---------- */
-.agg{border:1px solid var(--border);border-radius:var(--r);background:var(--surface);
-  margin-bottom:var(--s3);box-shadow:var(--shadow)}
-.agg>summary{padding:10px 14px;cursor:pointer;font-size:13px;display:flex;align-items:center;gap:8px}
-.agg>summary:hover{color:var(--fg)}
-.agg>summary .hint{font-weight:400}
-.aggl{border-top:1px solid var(--border);max-height:300px;overflow:auto}
-.aggrow{display:flex;align-items:center;gap:10px;padding:7px 14px;border-bottom:1px solid var(--border);
-  flex-wrap:wrap}
-.aggrow:last-child{border-bottom:0}
-.aggrow:hover{background:var(--surface-2)}
-.aggrow .mname{font-family:var(--mono);font-size:13px;min-width:230px}
 
 /* ---------- 选择器 ---------- */
 .picker{border:1px solid var(--border);border-radius:var(--r-sm);overflow:hidden;background:var(--bg)}
@@ -665,38 +648,12 @@ function renderProviders(banners) {
     + '<div class="toolbar">'
     + '<button class="btn primary" data-act="add">' + icon('plus') + '添加上游</button>'
     + '<button class="btn" data-act="probeAll">' + icon('play') + '全部探活</button>'
-    + '<span class="hint">' + S.providers.length + ' 个上游</span>'
     + '</div>'
     + '<div class="scroll">' + (S.providers.length
       ? '<table><thead><tr><th>ID</th><th>协议</th><th>Base URL</th><th>密钥</th><th>并发/RPM</th>'
         + '<th>请求</th><th>延迟</th><th>在途/排队</th><th>探活</th><th>状态</th><th></th></tr></thead><tbody>'
         + rows + '</tbody></table>'
       : '<div class="empty">' + icon('cloud') + '还没有上游</div>') + '</div>';
-}
-
-/** 「同名模型挂在多个中转」时的一次性聚合入口。 */
-function renderAggregation() {
-  const idx = modelIndex();
-  if (idx.length === 0) return '';
-  const rows = idx.map(({ model, owners, isAlias }) => {
-    const badge = owners.length >= 2
-      ? '<span class="badge warn">' + owners.length + ' 个站</span>'
-      : '<span class="badge">1 个站</span>';
-    return '<div class="aggrow">'
-      + '<span class="mname">' + esc(model) + '</span>'
-      + badge
-      + '<span class="hint">' + esc(owners.join(' · ')) + '</span>'
-      + '<span class="spacer"></span>'
-      + (isAlias
-        ? '<span class="badge on">已是别名</span>'
-          + '<button class="link" data-act="redit" data-alias="' + esc(model) + '">编辑</button>'
-        : '<button class="btn" data-act="aggr" data-model="' + esc(model) + '">建别名</button>')
-      + '</div>';
-  }).join('');
-  // 默认展开：这是「一个模型挂多个中转」的主要入口，藏起来等于没做
-  return '<details class="agg" open><summary>从上游模型直接建别名'
-    + '<span class="hint"> —— 同名模型挂在多个中转时，一次把全部挂上去</span></summary>'
-    + '<div class="aggl">' + rows + '</div></details>';
 }
 
 /** 一条路由的实测结果：每个候选单独一行，回答「这个站到底能不能出这个模型」。 */
@@ -768,54 +725,93 @@ const tbox = (ok, text) =>
   '<div class="rtest" style="border:1px solid var(--line);border-radius:8px">'
   + '<span class="fl ' + (ok ? 'ok' : 'bad') + '">' + esc(text) + '</span></div>';
 
-function renderRoutes(banners) {
-  const uniq = [...new Set(S.providers.map((p) => p.id))];
+/**
+ * 路由页的数据视图：把「上游声明了哪些模型」与「哪些模型已配置路由」并成一张表。
+ *
+ * 之所以要并：同一台站常常对 A 模型开着 chat、对 B 模型只开 responses；
+ * 而同一个模型又常散在好几台站上。用户真正想知道的是——
+ * 这个模型有哪些站能给、我现在配了没有、要不要配。
+ */
+function routeRows() {
   const byId = new Map(S.providers.map((p) => [p.id, p]));
-  const blocks = S.routes.map((r) => {
-    const chain = r.targets.map((t, i) => {
-      const p = byId.get(t.provider);
-      const br = p && p.runtime ? p.runtime.breaker : undefined;
-      const open = !!br && br.state === 'open';
-      const gone = !p;
-      const off = !!p && p.enabled === false;
-      const cls = gone || open ? ' ban' : t.fallbackOnly ? ' fb' : '';
-      const tag = gone
-        ? '<i>不存在</i>'
-        : open
-          ? '<i>' + Math.ceil(br.retryInMs / 1000) + 's 后重试</i>'
-          : off
-            ? '<i>已停用</i>'
-            : t.fallbackOnly
-              ? '<i>兜底</i>'
-              : t.weight !== 1
-                ? '<i>×' + t.weight + '</i>'
-                : '';
-      return (i ? '<span class="arrow">→</span>' : '')
-        + '<span class="tgt' + cls + '" title="' + esc(t.provider + ':' + t.model) + '">'
-        + esc(t.provider) + ':' + esc(t.model) + tag + '</span>';
-    }).join('');
-    return '<div class="route">'
-      + '<span class="alias">' + esc(r.alias) + '</span>'
-      + '<span class="badge">' + (r.strategy === 'priority' ? '按顺序' : '加权分摊') + '</span>'
-      + '<span class="chain">' + chain + '</span>'
-      + '<span class="spacer"></span>'
-      + '<button class="btn" data-act="rtest" data-alias="' + esc(r.alias) + '">'
-        + icon('play') + '测试</button>'
-      + '<button class="link" data-act="redit" data-alias="' + esc(r.alias) + '">'
-        + icon('pencil') + '编辑</button>'
-      + '<button class="link danger" data-act="rdel" data-alias="' + esc(r.alias) + '">'
-        + icon('trash') + '删除</button>'
-      + '</div>'
-      + renderRouteTest(r.alias);
+  const map = new Map();
+
+  const touch = (model) => {
+    if (!map.has(model)) map.set(model, { model, owners: [], route: null });
+    return map.get(model);
+  };
+
+  for (const p of S.providers) {
+    for (const m of p.models || []) touch(m).owners.push(p.id);
+  }
+  // 路由里可能出现上游没声明的模型（用户直接写了 providerId:model），也要列出来
+  for (const r of S.routes) touch(r.alias).route = r;
+
+  const rows = [...map.values()];
+  rows.sort((a, b) => Number(!!b.route) - Number(!!a.route)
+    || b.owners.length - a.owners.length
+    || a.model.localeCompare(b.model));
+  return { rows, byId };
+}
+
+/** 一个上游 chip：停用/熔断/已删除都要看得出来，否则用户以为它在撑着。 */
+function ownerChip(id, p) {
+  if (!p) return '<span class="badge err" title="该上游已被删除">' + esc(id) + '</span>';
+  const br = p.runtime ? p.runtime.breaker : undefined;
+  if (br && br.state === 'open') {
+    return '<span class="badge err" title="熔断中">' + esc(id) + '</span>';
+  }
+  if (p.enabled === false) return '<span class="badge off" title="已停用">' + esc(id) + '</span>';
+  return '<span class="badge">' + esc(id) + '</span>';
+}
+
+function renderRoutes(banners) {
+  const { rows, byId } = routeRows();
+
+  const body = rows.map(({ model, owners, route }) => {
+    const chain = owners.length
+      ? '<span class="owners">' + owners.map((id) => ownerChip(id, byId.get(id))).join('') + '</span>'
+      : '<span class="hint">—</span>';
+
+    const routeCell = route
+      ? '<span class="badge on">' + (route.strategy === 'priority' ? '按顺序' : '加权分摊') + '</span>'
+        + '<span class="num" style="margin-left:7px">' + route.targets.length + ' 个候选</span>'
+      : '<span class="hint">未配置</span>';
+
+    const ops = route
+      ? '<button class="btn" data-act="rtest" data-alias="' + esc(route.alias) + '">'
+          + icon('play') + '测试</button>'
+        + '<button class="link" data-act="redit" data-alias="' + esc(route.alias) + '">'
+          + icon('pencil') + '设置</button>'
+        + '<button class="link danger" data-act="rdel" data-alias="' + esc(route.alias) + '">'
+          + icon('trash') + '删除</button>'
+      : '<button class="btn" data-act="aggr" data-model="' + esc(model) + '">'
+          + icon('pencil') + '设置</button>';
+
+    const main = '<tr>'
+      + '<td class="model mono">' + esc(model) + '</td>'
+      + '<td>' + chain + '</td>'
+      + '<td>' + routeCell + '</td>'
+      + '<td class="ops">' + ops + '</td>'
+      + '</tr>';
+
+    const detail = route ? renderRouteTest(route.alias) : '';
+    return main + (detail
+      ? '<tr class="failrow" data-detail="' + esc(route.alias) + '"><td colspan="4">'
+        + detail + '</td></tr>'
+      : '');
   }).join('');
 
   $('[data-view=route]').innerHTML = banner(banners)
-    + renderAggregation()
     + '<div class="toolbar">'
     + '<button class="btn primary" data-act="radd">' + icon('plus') + '新增路由</button>'
-    + '<span class="hint">' + S.routes.length + ' 条路由</span></div>'
-    + (S.routes.length ? '<div class="routes">' + blocks + '</div>'
-      : '<div class="scroll"><div class="empty">' + icon('route') + '还没有别名路由</div></div>');
+    + '</div>'
+    + '<div class="scroll route-tbl">'
+    + (rows.length
+      ? '<table><thead><tr><th>模型</th><th>所属上游</th><th>路由</th><th></th></tr></thead><tbody>'
+        + body + '</tbody></table>'
+      : '<div class="empty">' + icon('route') + '还没有任何模型 —— 先在上游里拉取模型</div>')
+    + '</div>';
 }
 
 function renderKeys(banners) {
@@ -836,7 +832,6 @@ function renderKeys(banners) {
   $('[data-view=key]').innerHTML = banner(banners)
     + '<div class="toolbar">'
     + '<button class="btn primary" data-act="kadd">' + icon('plus') + '新建密钥</button>'
-    + '<span class="hint">' + S.keys.length + ' 个网关密钥</span>'
     + '</div>'
     + '<div class="scroll"><table style="min-width:600px"><thead><tr><th>名字</th><th>密钥</th>'
     + '<th>状态</th><th>允许模型</th><th></th></tr></thead><tbody>'
@@ -1107,9 +1102,9 @@ function openRoute(r, providers, prefill) {
   const targets = (r ? r.targets : prefill ? prefill.targets : null)
     || [{ provider: providers[0].id, model: '', weight: 1, fallbackOnly: false }];
   const form = modal(
-    r ? '编辑路由 ' + r.alias : prefill ? '建别名 ' + prefill.alias : '新增路由',
+    r ? '路由设置 · ' + r.alias : prefill ? '路由设置 · ' + prefill.alias : '新建路由',
     '<div class="row">'
-    + F('alias', '别名 <span class="hint">客户端填这个</span>', alias, { placeholder: 'sonnet', mono: true })
+    + F('alias', '名称 <span class="hint">客户端请求时填这个</span>', alias, { placeholder: 'sonnet', mono: true })
     + '<label class="fit" style="width:190px"><span>策略</span><select name="strategy">'
       + '<option value="balance"' + (strategy !== 'priority' ? ' selected' : '') + '>加权分摊</option>'
       + '<option value="priority"' + (strategy === 'priority' ? ' selected' : '') + '>按顺序</option>'
