@@ -14,6 +14,8 @@ import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { createServer, type AddressInfo } from 'node:net';
+
 import { startMock } from './mock-upstream.mjs';
 
 // 必须在导入 src/server.ts（进而导入 src/config.ts）之前设好 ——
@@ -590,31 +592,39 @@ test('删掉最后一把密钥：对局域网开放时拒绝（既不自锁也�
  * settings
  * ------------------------------------------------------------------ */
 
-test('改设置：端口变化要提示重启，host 与 auth 立即生效', async () => {
+test('改设置：端口当场重绑、其余立即生效；并发上限仍需重启', async () => {
   const h = await bringUp();
   try {
     const res = await h.call('PATCH', '/api/settings', {
-      port: 29999,
+      port: 0, // 0 = 让系统挑空闲端口，正好用来测重绑而不占用固定端口
       defaults: { timeoutMs: 30_000, concurrency: 4 },
     });
     assert.equal(res.status, 200, res.text);
-    assert.ok(res.json.restartRequired.includes('port'), 'port 变化必须提示重启');
-    assert.ok(res.json.restartRequired.includes('defaults.concurrency'));
+
+    // 端口不再是「需要重启」——已经当场换过去了
+    assert.ok(!res.json.restartRequired.includes('port'), `端口不该再要求重启：${res.json.restartRequired}`);
+    assert.ok(res.json.rebound, '应当回报新地址');
+    // 但并发上限缓存在限流器里，改它仍需重启
+    assert.ok(
+      res.json.restartRequired.includes('defaults.concurrency'),
+      '并发上限仍应提示需重启',
+    );
 
     const cfg = readConfig();
-    assert.equal(cfg.port, 29999);
     assert.equal(cfg.defaults.timeoutMs, 30_000);
     assert.equal(cfg.defaults.concurrency, 4);
 
     // timeoutMs 是每次请求读的，无需重启即生效
-    assert.equal((await h.state).json.defaults.timeoutMs, 30_000);
+    const port = Number(new URL(res.json.rebound).port) || h.server.port;
+    const st = await fetch(`http://127.0.0.1:${port}/api/state`, { headers: { 'x-api-key': KEY } });
+    assert.equal((await st.json()).defaults.timeoutMs, 30_000);
 
     // 切到 auth='none' 且对外监听 → 必须警告
     const open = await h.call('PATCH', '/api/settings', { auth: 'none', host: '0.0.0.0' });
-    assert.equal(open.status, 200);
+    assert.equal(open.status, 200, open.text);
     assert.match(open.json.warnings.join(' '), /白嫖/);
 
-    const bad = await h.call('PATCH', '/api/settings', { port: 0 });
+    const bad = await h.call('PATCH', '/api/settings', { port: -1 });
     assert.equal(bad.status, 400);
     assert.equal((await h.call('PATCH', '/api/settings', {})).status, 400, '空 patch 应被拒绝');
   } finally {
@@ -822,6 +832,94 @@ test('路由候选保留各自的上游（不能被统一写成第一个上游�
     assert.match(html, /providerOptions\(providers,/, '候选下拉必须按选中项生成选项');
     assert.match(html, /selected'|\bselected\b/, '必须输出 select 的 selected 标记');
   } finally {
+    await h.close();
+  }
+});
+
+test('PATCH /api/settings 改端口会当场重绑，不必重启（统计与熔断状态都保留）', async () => {
+  const h = await bringUp();
+  try {
+    // 先制造一点状态：一条会失败的请求，让上游统计有数
+    await h.call('POST', '/api/providers', {
+      id: 'p1',
+      type: 'openai',
+      baseUrl: `${h.mock.url}/v1`,
+      apiKey: 'sk',
+      models: ['mock-echo'],
+    });
+    await h.call('PUT', '/api/routes', { alias: 'm', targets: [{ provider: 'p1', model: 'mock-echo' }] });
+    await fetch(`${h.base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': KEY },
+      body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'x' }] }),
+    });
+
+    const before = (await h.state).json.stats.totals.requests;
+    assert.ok(before >= 1);
+
+    const port = await new Promise<number>((r) => {
+      const srv = createServer();
+      srv.listen(0, '127.0.0.1', () => {
+        const p = (srv.address() as AddressInfo).port;
+        srv.close(() => r(p));
+      });
+    });
+    const res = await h.call('PATCH', '/api/settings', { port });
+
+    assert.equal(res.status, 200, res.text);
+    assert.equal(res.json.ok, true);
+    // 已经当场换过去了，所以不该再让用户「重启才生效」
+    assert.deepEqual(res.json.restartRequired, [], '端口改动不该再要求重启');
+    assert.ok(res.json.rebound, '应当回报新地址');
+
+    // 新端口真的活着
+    const health = await fetch(`http://127.0.0.1:${port}/health`);
+    assert.equal(health.status, 200);
+
+    // 状态是同一个进程里的，必须延续
+    const after = await fetch(`http://127.0.0.1:${port}/api/state`, { headers: { 'x-api-key': KEY } });
+    const st = await after.json();
+    assert.ok(
+      st.stats.totals.requests >= before,
+      `统计应当延续（切换前 ${before}，切换后 ${st.stats.totals.requests}）—— 否则说明是重启而非重绑`,
+    );
+
+    // 旧端口应已释放
+    await new Promise((r) => setTimeout(r, 900));
+    await assert.rejects(
+      fetch(`http://127.0.0.1:${h.server.port}/health`, { signal: AbortSignal.timeout(1200) }),
+      '旧端口应已不再接受连接',
+    );
+
+    // 配置也落盘了
+    assert.equal(readConfig().port, port);
+  } finally {
+    await h.close();
+  }
+});
+
+test('改端口失败（端口被占用）要回滚，服务留在原地址', async () => {
+  const h = await bringUp();
+  const { createServer } = await import('node:net');
+  const blocker = createServer();
+  await new Promise<void>((r) => blocker.listen(0, '127.0.0.1', () => r()));
+  const takenPort = (blocker.address() as any).port;
+  try {
+    const before = readConfig();
+    const res = await h.call('PATCH', '/api/settings', { port: takenPort });
+
+    assert.equal(res.status, 409, res.text);
+    assert.equal(res.json.ok, false);
+    assert.match(res.json.errors.join(' '), /已被占用/);
+    assert.match(res.json.errors.join(' '), /仍在/, '要告诉用户服务还在哪');
+
+    // 配置必须回滚，否则用户以为改成功了，而服务其实还在老地方
+    assert.deepEqual(readConfig(), before, '失败时不得改动配置');
+
+    // 原端口继续服务
+    assert.equal((await fetch(`${h.base}/health`)).status, 200);
+  } finally {
+    await new Promise<void>((r) => blocker.close(() => r()));
     await h.close();
   }
 });

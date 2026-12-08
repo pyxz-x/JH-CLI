@@ -94,6 +94,11 @@ export interface AdminApi {
   probe(only?: string[]): Promise<ProbeResult[]>;
   /** 对一个「上游 + 模型」发一次真实的最小请求，回报能不能用。 */
   test(req: { provider: string; model: string; stream?: boolean }): Promise<TestOutcome>;
+  /**
+   * 换监听地址/端口。成功返回新地址；失败时原监听保持不变（调用方应回滚配置）。
+   * 可选：测试里可能不提供。
+   */
+  rebind?(host: string, port: number): Promise<{ host: string; port: number; url: string }>;
   logs(n: number): RequestLog[];
 }
 
@@ -381,13 +386,23 @@ function takeString(o: Rec, key: string, errors: string[], fallback?: string): s
   return v;
 }
 
-function takeInt(o: Rec, key: string, errors: string[], fallback?: number): number | undefined {
+/**
+ * 读一个整数。`min` 默认 1（正整数），但 port 允许 0 —— 0 在聚盒里
+ * 是「让系统挑一个空闲端口」的合法写法，不能与「非法」混为一谈。
+ */
+function takeInt(
+  o: Rec,
+  key: string,
+  errors: string[],
+  fallback?: number,
+  min = 1,
+): number | undefined {
   if (!(key in o)) return fallback;
   const v = o[key];
   if (v === undefined || v === null || v === '') return undefined;
   const n = typeof v === 'number' ? v : Number(v);
-  if (!Number.isInteger(n) || n < 1) {
-    errors.push(`${key} 必须是正整数`);
+  if (!Number.isInteger(n) || n < min) {
+    errors.push(key === 'port' ? 'port 必须是 0-65535 的整数（0 表示自动选空闲端口）' : `${key} 必须是正整数`);
     return fallback;
   }
   return n;
@@ -835,7 +850,11 @@ const RESTART_BOUND = new Set([
 
 const DEFAULT_FIELDS = ['timeoutMs', 'concurrency', 'breakerThreshold', 'breakerCooldownMs'] as const;
 
-function handleSettings(method: string, body: Rec | undefined, api: AdminApi): Response {
+async function handleSettings(
+  method: string,
+  body: Rec | undefined,
+  api: AdminApi,
+): Promise<Response> {
   if (method !== 'PATCH' && method !== 'PUT') return methodNotAllowed(method, '/api/settings');
   if (!body) return fail('请求体必须是 JSON 对象');
 
@@ -854,7 +873,7 @@ function handleSettings(method: string, body: Rec | undefined, api: AdminApi): R
   }
 
   if ('port' in body) {
-    const port = takeInt(body, 'port', errors);
+    const port = takeInt(body, 'port', errors, undefined, 0);
     if (port === undefined) errors.push('port 必须是正整数');
     else if (port > 65535) errors.push('port 不能超过 65535');
     else {
@@ -894,6 +913,34 @@ function handleSettings(method: string, body: Rec | undefined, api: AdminApi): R
   if (!res.ok) return toResponse(res);
 
   const warnings = [...res.warnings];
+  const bound: string[] = [];
+
+  // 端口/监听地址变了就当场重绑 —— 不必让用户自己重启，
+  // 也不必把面板看到一半的东西全丢掉（统计、熔断、限流都是同一个进程里的状态）。
+  const endpointChanged = patch.host !== undefined || patch.port !== undefined;
+  if (endpointChanged && api.rebind) {
+    try {
+      const b = await api.rebind(next.host, next.port);
+      bound.push(b.url);
+      const i = restartRequired.indexOf('host');
+      if (i >= 0) restartRequired.splice(i, 1);
+      const j = restartRequired.indexOf('port');
+      if (j >= 0) restartRequired.splice(j, 1);
+    } catch (e) {
+      // 新端口绑不上：把配置回滚，服务留在原地址继续跑。
+      // 否则用户会以为改成功了，而实际上服务已经不在他以为的地方。
+      const back = commit(api, cfg);
+      const why = (e as { code?: string }).code === 'EADDRINUSE'
+        ? `${next.host}:${next.port} 已被占用`
+        : (e as Error).message;
+      return jsonResponse({
+        ok: false,
+        errors: [`切换监听地址失败：${why}。已保持原配置，服务仍在 ${cfg.host}:${cfg.port}。`],
+        warnings: back.warnings,
+        restartRequired: [],
+      }, 409);
+    }
+  }
   if (next.auth === 'none' && !isLoopbackHost(next.host)) {
     warnings.push(
       `auth 已设为 'none'，而 ${next.host} 对局域网开放 —— 同网段任何人都能白嫖你的上游。`,
@@ -904,6 +951,8 @@ function handleSettings(method: string, body: Rec | undefined, api: AdminApi): R
     errors: [],
     warnings,
     restartRequired: [...new Set(restartRequired)],
+    /** 重绑成功后的实际地址；面板据此把用户带到新地址。 */
+    ...(bound.length > 0 ? { rebound: bound[0] } : {}),
   });
 }
 

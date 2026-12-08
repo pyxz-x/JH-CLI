@@ -967,6 +967,33 @@ function renderLogs(banners) {
     + '</div>';
 }
 
+/**
+ * 换端口后的过渡页。
+ *
+ * 直接 location.href 会闪一下白屏，用户容易以为面板挂了；
+ * 铺一层说明 + 手动链接，跳转失败也有地方可点。
+ */
+function showSwitching(target, narrowed) {
+  closeModal();
+  // 只展示端口，不展示完整 URL —— target 里带着 __k=密钥，
+  // 把它印在屏幕上等于把密钥给人看（截图、录屏、旁人一眼）。
+  const shownPort = (() => { try { return new URL(target).port; } catch { return ''; } })();
+  document.body.insertAdjacentHTML('beforeend',
+    '<div class="backdrop" id="switchmask"><div class="modal" style="width:min(460px,100%)">'
+    + '<h2>' + icon('refresh') + '正在切换</h2>'
+    + '<div class="body">'
+    + '<div>面板即将迁移到新端口 <span class="mono">' + esc(shownPort) + '</span>。</div>'
+    + (narrowed
+        ? '<div class="hint" style="color:var(--warn)">新地址只监听本机 —— 如果你是从局域网访问的，'
+          + '切换后将无法访问，需在本机上打开。</div>'
+        : '')
+    + '<div class="hint">如果浏览器没有自动跳转，点下面的链接。</div>'
+    + '</div><div class="foot">'
+    + '<a class="btn primary" href="' + esc(target) + '">打开新地址</a>'
+    + '</div></div></div>');
+  setTimeout(() => { location.href = target; }, 1200);
+}
+
 /* ---------------- 上游表单 ---------------- */
 
 function providerForm(p, mode) {
@@ -1208,7 +1235,7 @@ function openSettings() {
       + '<option value="__custom"' + (!['0.0.0.0', '127.0.0.1'].includes(S.host) ? ' selected' : '') + '>其它（手动输入）</option>'
     + '</select></label>'
     + F('hostCustom', '自定义地址', !['0.0.0.0', '127.0.0.1'].includes(S.host) ? S.host : '', { mono: true, placeholder: '192.168.1.10' })
-    + F('port', '端口', S.port, { type: 'number', hint: '改动需重启' })
+    + F('port', '端口', S.port, { type: 'number' })
     + '</div>'
     + '<div class="row">'
     + '<label><span>鉴权</span><select name="auth">'
@@ -1241,9 +1268,26 @@ function openSettings() {
     };
     Object.keys(body).forEach((k) => body[k] === undefined && delete body[k]);
     const r = await api('PATCH', '/api/settings', body);
-    toast('设置已保存');
-    (r.restartRequired || []).forEach((x) => toast(x + ' 需要重启服务才生效', 'warn', 6000));
     (r.warnings || []).forEach((w) => toast(w, 'warn', 5000));
+    (r.restartRequired || []).forEach((x) => toast(x + ' 需要重启服务才生效', 'warn', 6000));
+
+    if (r.rebound) {
+      // 端口已当场切过去了 —— 还留在这个页面上只会看到"连不上"。
+      // 用 location.hostname 而不是服务端给的 host：服务端报的是 0.0.0.0/::，
+      // 那对浏览器没有意义；用户是从哪个名字进来的，就还用哪个名字回去。
+      const port = new URL(r.rebound).port;
+      const k = localStorage.getItem(KEYS);
+      // 端口变了就是新的 origin，localStorage 不会跟过去 —— 用 fragment 带一趟
+      const frag = '#' + TAB + (k ? '&__k=' + encodeURIComponent(k) : '');
+      const target = location.protocol + '//' + location.hostname + (port ? ':' + port : '')
+        + location.pathname + frag;
+      const narrowed = new URL(r.rebound).hostname === '127.0.0.1'
+        && !/^(127\.|localhost$|\[::1\]$)/.test(location.hostname);
+      showSwitching(target, narrowed);
+      return;
+    }
+
+    toast('设置已保存');
     closeModal();
     await refresh();
   };
@@ -1526,7 +1570,27 @@ async function refresh() {
   }, 5000);
 }
 
-TAB = (location.hash || '').replace('#', '') || 'provider';
+/**
+ * 换端口时密钥要跟着走一趟。
+ *
+ * localStorage 是**按 origin 隔离**的，端口一变就全丢 —— 用户刚改完端口，
+ * 下一屏就要重新输密钥，体验很差。改用 URL fragment 传递：
+ * fragment 不会发给服务器、不会出现在 Referer，落地后立刻从地址栏抹掉。
+ */
+(function adoptKeyFromFragment() {
+  const m = /(?:^|[#&])__k=([^&]*)/.exec(location.hash);
+  if (!m) return;
+  try {
+    const v = decodeURIComponent(m[1] || '');
+    if (v) localStorage.setItem(KEYS, v);
+  } catch {
+    /* 编码坏了就当没带 */
+  }
+  const rest = location.hash.replace(/(?:^#|&)__k=[^&]*/, '').replace(/^#/, '');
+  history.replaceState(null, '', location.pathname + location.search + (rest ? '#' + rest : ''));
+})();
+
+TAB = (location.hash || '').replace('#', '').split('&')[0] || 'provider';
 if (!TABS.some(([k]) => k === TAB)) TAB = 'provider';
 if (localStorage.getItem(KEYS)) refresh().catch(() => {}); else askLogin(false);
 </script>

@@ -190,6 +190,27 @@ test('弹窗只能由「取消」或 ESC 收起，点遮罩空白处不关', () 
   assert.match(HTML, /ev\.key === 'Escape'/, 'ESC 仍应能关闭');
 });
 
+test('换端口后密钥不能丢，且不该在屏幕上暴露', () => {
+  // localStorage 按 origin 隔离，端口一变就全丢 —— 用户刚改完端口就要重新输密钥。
+  // 用 URL fragment 带一趟：不发给服务器、不进 Referer，落地后立刻抹掉。
+  assert.match(HTML, /adoptKeyFromFragment/, '启动时要能从 fragment 接收密钥');
+  assert.match(HTML, /history\.replaceState/, '接收后要把 fragment 里的密钥抹掉');
+
+  // 但过渡页上不能把带密钥的 URL 印出来（截图/录屏/旁人一眼就是泄露）
+  const mask = /function showSwitching[\s\S]*?setTimeout/.exec(HTML)?.[0] ?? '';
+  assert.ok(mask, '找不到过渡页函数');
+  // esc(target) 出现在 href 里是必须的（链接总要有目标），
+  // 关键是它不能出现在**可见文本**里。数一数出现次数并核对每一处都在 href 上。
+  const all = [...mask.matchAll(/esc\(target\)/g)].length;
+  const inHref = [...mask.matchAll(/href="'\s*\+\s*esc\(target\)/g)].length;
+  assert.equal(
+    all,
+    inHref,
+    `带密钥的完整 URL 只能出现在 href 里，实际 ${all} 处中有 ${all - inHref} 处是可见文本`,
+  );
+  assert.match(mask, /shownPort/, '可见文本应展示端口而非完整地址');
+});
+
 test('吸顶不能依赖写死的高度 —— 图标尺寸一变就会错位', () => {
   // 真实踩过：nav 原本写 top:47px 来吸在 header 下面，图标从 22px 改到 40px 后
   // header 涨到 60px，那个 47 立刻失效，页签要么被盖住要么留缝。

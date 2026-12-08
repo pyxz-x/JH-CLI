@@ -74,6 +74,8 @@ export interface RunningServer {
   url: string;
   host: string;
   port: number;
+  /** 换监听地址；失败时原监听保持不动。 */
+  rebind(host: string, port: number): Promise<{ host: string; port: number; url: string }>;
   close(): Promise<void>;
   snapshot(): ServerSnapshot;
 }
@@ -496,6 +498,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       bind: { host: boundAddress.address, port: boundAddress.port },
     }),
     probe: (only) => probeAll(cfg.providers, only, redact),
+    rebind: (h, p) => rebind(h, p),
     test: testCandidate,
     logs: (n) => readRequestLogs(7).slice(-n),
   };
@@ -781,7 +784,8 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     }
   }
 
-  const server = createServer((req, res) => {
+  /** 请求处理器。rebind 时新 server 复用它，所以换端口不影响任何行为。 */
+  const requestHandler = (req: IncomingMessage, res: ServerResponse): void => {
     sockets.add(res.socket);
     handle(req, res).catch((e: unknown) => {
       try {
@@ -795,15 +799,27 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
         /* ignore */
       }
     });
-  });
+  };
 
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(port, host, () => {
-      server.off('error', reject);
-      resolve();
-    });
-  });
+  /** 在一个地址上听；失败时抛错，且不留半死的 server。 */
+  async function bind(h: string, p: number): Promise<ReturnType<typeof createServer>> {
+    const srv = createServer(requestHandler);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        srv.once('error', reject);
+        srv.listen(p, h, () => {
+          srv.off('error', reject);
+          resolve();
+        });
+      });
+    } catch (e) {
+      srv.close();
+      throw e;
+    }
+    return srv;
+  }
+
+  let server = await bind(host, port);
 
   const addr = server.address() as AddressInfo;
   boundAddress = { host: addr.address, port: addr.port };
@@ -853,10 +869,40 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     }
   }
 
+  /**
+   * 换监听地址/端口。
+   *
+   * 顺序是**先绑新地址，成功了才放掉旧的** —— 这样新端口被占用时
+   * 服务照旧在原端口活着，不会落得「新旧都没有」的结果。
+   *
+   * 旧 server 不是立刻 close：当前这个请求的响应还在它的 socket 上没发完。
+   * 延迟关闭 + 主动断开残留连接，用户那边能正常收到「已切换」的响应。
+   */
+  async function rebind(nextHost: string, nextPort: number): Promise<{ host: string; port: number; url: string }> {
+    const prev = server;
+    const next = await bind(nextHost, nextPort);
+    const na = next.address() as AddressInfo;
+    server = next;
+    boundAddress = { host: na.address, port: na.port };
+    const dh = na.address === '::' || na.address === '0.0.0.0' ? '127.0.0.1' : na.address;
+    const nextUrl = `http://${dh}:${na.port}`;
+
+    const stale = new Set(sockets);
+    sockets.clear();
+    // 给当前响应留出写回的时间，再收掉旧监听与残留连接
+    setTimeout(() => {
+      prev.close(() => undefined);
+      for (const sock of stale) sock.destroy();
+    }, 400).unref?.();
+
+    return { host: na.address, port: na.port, url: nextUrl };
+  }
+
   return {
     url,
     host: addr.address,
     port: addr.port,
+    rebind,
     snapshot: () => ({ ...log.snapshot(), limiters: limiters.snapshot() }),
     async close() {
       watcher?.close();
