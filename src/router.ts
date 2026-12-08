@@ -183,7 +183,7 @@ export function clientGateEvidence(bodyText: string): string | undefined {
   return undefined;
 }
 
-/** 协议方言 → 该模型实际打到的上游端点。 */
+/** 协议 → 该模型实际打到的上游端点。 */
 export function protocolPathFor(
   provider: { type: string; modelEndpoints?: Record<string, string> },
   model: string,
