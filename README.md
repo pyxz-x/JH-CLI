@@ -346,9 +346,16 @@ juhe config path|show
 | 按客户端指纹放行 | `This service only supports Codex CLI, Claude Code and Gemini CLI` | 换站，并提示给该上游设 `User-Agent` |
 | 纯粹的请求错误 | `messages: field required` / `invalid temperature` | **不换站**，原样回传 |
 
-**关于按客户端放行的站**：网关默认透传客户端的 `User-Agent`，所以 Claude Code 直连能过；
-但面板里的「测试」没有客户端 UA。在这类上游的「User-Agent」字段里显式写一个它认的值，
-行为就稳定了。**显式配置永远赢过客户端的** —— 这一条之前是反的（配置被透传值覆盖），已修。
+**关于「只放行特定客户端」的站**：这条报文有两种完全不同的原因，别只想到 UA：
+
+| 原因 | 现象 | 怎么办 |
+| --- | --- | --- |
+| **端点不对** | 这类客户端（Codex / Claude Code / Gemini CLI）都不走 `/v1/chat/completions` | 把该模型的接口换成 `/v1/responses` 或 `/v1/messages`（`modelEndpoints`） |
+| **客户端指纹** | 站方按 `User-Agent` 判客户端 | 在该上游的 `User-Agent` 字段写一个它认的值 |
+
+实测里 `openminds` 是第一种（换到 `/v1/responses` 后立刻 200），`xingchi` 是第二种。
+网关默认透传客户端的 `User-Agent`，所以用 Claude Code 直连时它能自然通过；面板的「测试」没有
+客户端 UA，才会被挡。**显式配置永远赢过透传值** —— 这一条之前是反的（配置被覆盖），已修。
 
 另有**熔断**：单个上游连续失败达阈值（默认 3）即打开，冷却 30s 后放行一个探针，
 探针成功则关闭。一次成功即重置计数 —— 健康的站不会因为偶发故障被踢出。

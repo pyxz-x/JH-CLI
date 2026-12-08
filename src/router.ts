@@ -187,9 +187,14 @@ export function clientGateEvidence(bodyText: string): string | undefined {
 export function clientGateHint(bodyText: string): string | undefined {
   const ev = clientGateEvidence(bodyText);
   if (!ev) return undefined;
+  // 实测教训：同一条「只支持 X CLI」报文有两种完全不同的原因，只提 UA 会把人带偏。
+  // openminds 那次真正的原因是端点 —— 这些客户端都不走 /v1/chat/completions。
   return (
-    `该站按客户端指纹放行（识别到「${ev}」）。网关默认透传客户端的 User-Agent，` +
-    '而这个站只认特定客户端 —— 在该上游的「User-Agent」里显式写一个它认的值即可稳定。'
+    `该站只放行特定客户端（识别到「${ev}」）。两种常见原因，按顺序试：` +
+    '① 端点不对 —— 这类客户端走 /v1/messages 或 /v1/responses，而本次走的是 ' +
+    '/v1/chat/completions，把该模型的接口换掉试试；' +
+    '② 客户端指纹 —— 网关会透传客户端的 User-Agent，而面板「测试」没有 UA，' +
+    '给该上游设一个 User-Agent 即可。'
   );
 }
 

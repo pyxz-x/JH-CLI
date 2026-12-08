@@ -897,7 +897,10 @@ test('POST /api/test 对「按客户端放行」的站给出可照做的提示�
     assert.match(o.error, /only supports Codex CLI/, '上游原话要带回来');
     // 这类失败最容易被误判成「模型不对」或「key 失效」，必须点明真正的原因
     assert.ok(o.hint, '应当给出提示');
-    assert.match(o.hint, /按客户端指纹放行/);
+    assert.match(o.hint, /只放行特定客户端/);
+    // 这条报错有两种原因，提示必须都提到，否则会把人带偏（实测踩过）
+    assert.match(o.hint, /端点不对/);
+    assert.match(o.hint, /\/v1\/(messages|responses)/);
     assert.match(o.hint, /User-Agent/, '提示要指出可照做的动作');
 
     // 按提示设上 UA → 立刻通。这就是用户照着做的修复路径。

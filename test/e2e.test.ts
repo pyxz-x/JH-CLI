@@ -791,7 +791,7 @@ test('按客户端放行的站：没设 userAgent 就是不通，且 502 要给�
     const body = await res.text();
     assert.match(body, /only supports Codex CLI/, '要把上游原话带回来');
     // 这类失败最容易被误判成「模型不对」或「key 失效」，必须点明真正的原因
-    assert.match(body, /按客户端指纹放行/, `应给出提示：${body}`);
+    assert.match(body, /只放行特定客户端/, `应给出提示：${body}`);
     assert.match(body, /User-Agent/, '提示要指出可照做的动作');
   } finally {
     await h.close();
