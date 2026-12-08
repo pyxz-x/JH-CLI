@@ -58,6 +58,7 @@ const green = (s: string): string => c('32', s);
 const red = (s: string): string => c('31', s);
 const yellow = (s: string): string => c('33', s);
 const cyan = (s: string): string => c('36', s);
+const magenta = (s: string): string => c('35', s);
 
 function out(line = ''): void {
   process.stdout.write(`${line}\n`);
@@ -358,7 +359,11 @@ function providerList(): number {
     ['ID', '方言', 'Base URL', '密钥', '并发', 'RPM', '状态', '模型数'],
     cfg.providers.map((p) => [
       bold(p.id),
-      p.type === 'anthropic' ? cyan('anthropic') : cyan('openai'),
+      p.type === 'anthropic'
+        ? cyan('anthropic')
+        : p.type === 'responses'
+          ? magenta('responses')
+          : cyan('openai'),
       normalizeBaseUrl(p.baseUrl),
       p.apiKey ? dim(maskKey(p.apiKey)) : dim('(无)'),
       String(p.concurrency ?? cfg.defaults.concurrency),
