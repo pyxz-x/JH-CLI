@@ -176,6 +176,20 @@ test('工具栏不放计数 —— 表格本身已经说明了有多少条', () 
   assert.equal(offenders.length, 0, `工具栏里还有计数：\n  ${offenders.join('\n  ')}`);
 });
 
+test('弹窗只能由「取消」或 ESC 收起，点遮罩空白处不关', () => {
+  // 用户反馈「点击候选之后会自己收起来」。根因是弹窗监听了整块遮罩的点击，
+  // 点到弹窗外的空白就 closeModal —— 而弹窗内容不长时遮罩区很大，
+  // 点候选/输入框附近很容易落到遮罩上，一关就把填好的东西全丢了。
+  const handler = /back\.addEventListener\('click'[\s\S]*?\n  \}\);/.exec(HTML)?.[0] ?? '';
+  assert.ok(handler, '找不到弹窗的点击处理');
+  assert.ok(
+    !/ev\.target\s*===\s*back/.test(handler),
+    '不该在点到遮罩本身时关闭弹窗',
+  );
+  assert.match(handler, /\[data-cancel\]/, '必须有明确的「取消」关闭路径');
+  assert.match(HTML, /ev\.key === 'Escape'/, 'ESC 仍应能关闭');
+});
+
 test('吸顶不能依赖写死的高度 —— 图标尺寸一变就会错位', () => {
   // 真实踩过：nav 原本写 top:47px 来吸在 header 下面，图标从 22px 改到 40px 后
   // header 涨到 60px，那个 47 立刻失效，页签要么被盖住要么留缝。
