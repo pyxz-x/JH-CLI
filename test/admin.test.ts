@@ -101,6 +101,27 @@ async function bringUp(overrides = {}) {
  * 面板外壳
  * ------------------------------------------------------------------ */
 
+test('面板 HTML 按 mtime 失效 —— 升级后不重启也能拿到新页面', async () => {
+  const h = await bringUp();
+  const file = join(import.meta.dirname, '../src/web/ui.html');
+  const original = readFileSync(file, 'utf8');
+  try {
+    const before = await (await fetch(`${h.base}/`)).text();
+    assert.equal(before, original, '首次应返回磁盘上的内容');
+
+    // 曾经的真 bug：面板 HTML 只在第一次读取时缓存，之后永不失效。
+    // 升级聚盒后，已经跑着的 serve 会一直吐旧页面 —— 表现为
+    // 「功能明明加了却找不到入口」，极难排查。必须按 mtime 失效。
+    writeFileSync(file, `${original}\n<!-- mtime-probe -->\n`);
+    await new Promise((r) => setTimeout(r, 20));
+    const after = await (await fetch(`${h.base}/`)).text();
+    assert.match(after, /mtime-probe/, '文件改了就该立刻生效');
+  } finally {
+    writeFileSync(file, original); // 无论如何都要还原（绝不能用 git checkout 兜底）
+    await h.close();
+  }
+});
+
 test('面板外壳不鉴权也能取到，且是真 HTML', async () => {
   const h = await bringUp();
   try {

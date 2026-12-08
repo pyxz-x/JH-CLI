@@ -499,6 +499,7 @@ function renderProviders(banners) {
       + '<td>' + (p.enabled ? '<span class="badge on">启用</span>'
                             : '<span class="badge off">停用</span>') + ' ' + brBadge + '</td>'
       + '<td class="ops">'
+        + '<button class="link" data-act="ptest" data-id="' + esc(p.id) + '">测试</button>'
         + '<button class="link" data-act="edit" data-id="' + esc(p.id) + '">编辑</button>'
         + '<button class="link" data-act="toggle" data-id="' + esc(p.id) + '">' + (p.enabled ? '停用' : '启用') + '</button>'
         + '<button class="link" data-act="copy" data-id="' + esc(p.id) + '">复制</button>'
@@ -510,7 +511,8 @@ function renderProviders(banners) {
     + '<div class="toolbar">'
     + '<button class="btn primary" data-act="add">添加上游</button>'
     + '<button class="btn" data-act="probeAll">全部探活</button>'
-    + '<span class="hint">' + S.providers.length + ' 个上游 · 点「编辑」改密钥，密钥从不回传到面板</span>'
+    + '<span class="hint">' + S.providers.length + ' 个上游'
+      + ' · 点「测试」验证该站能不能出某个模型 · 点「编辑」改密钥（密钥从不回传到面板）</span>'
     + '</div>'
     + '<div class="scroll">' + (S.providers.length
       ? '<table><thead><tr><th>ID</th><th>方言</th><th>Base URL</th><th>密钥</th><th>并发/RPM</th>'
@@ -570,6 +572,10 @@ function renderRouteTest(alias) {
   return '<div class="rtest">' + head + lines + '</div>';
 }
 
+const tbox = (ok, text) =>
+  '<div class="rtest" style="border:1px solid var(--line);border-radius:8px">'
+  + '<span class="fl ' + (ok ? 'ok' : 'bad') + '">' + esc(text) + '</span></div>';
+
 function renderRoutes(banners) {
   const uniq = [...new Set(S.providers.map((p) => p.id))];
   const blocks = S.routes.map((r) => {
@@ -582,7 +588,7 @@ function renderRoutes(banners) {
       + '<span class="badge">' + (r.strategy === 'priority' ? '按顺序' : '加权分摊') + '</span>'
       + '<span class="chain">' + chain + '</span>'
       + '<span class="spacer"></span>'
-      + '<button class="link" data-act="rtest" data-alias="' + esc(r.alias) + '">测试</button>'
+      + '<button class="btn" data-act="rtest" data-alias="' + esc(r.alias) + '">测试</button>'
       + '<button class="link" data-act="redit" data-alias="' + esc(r.alias) + '">编辑</button>'
       + '<button class="link danger" data-act="rdel" data-alias="' + esc(r.alias) + '">删除</button>'
       + '</div>'
@@ -596,7 +602,9 @@ function renderRoutes(banners) {
     + '<span class="hint">客户端只认别名；候选按顺序故障转移，<span class="tgt fb">兜底</span> 永不主动选中'
     + (uniq.length ? '' : ' · 还没有上游') + '</span></div>'
     + (S.routes.length ? '<div class="routes">' + blocks + '</div>'
-      : '<div class="scroll"><div class="empty">还没有别名路由。客户端直接填 <span class="mono">上游id:模型名</span> 也能用。</div></div>');
+      : '<div class="scroll"><div class="empty">还没有别名路由。客户端直接填 '
+        + '<span class="mono">上游id:模型名</span> 也能用。<br>'
+        + '想先确认某个站能不能出某个模型？去「上游」页签点每行的 <b>测试</b>。</div></div>');
 }
 
 function renderKeys(banners) {
@@ -991,6 +999,45 @@ document.addEventListener('click', async (ev) => {
   const act = el.dataset.act;
   const find = (id) => S.providers.find((p) => p.id === id);
   try {
+    if (act === 'ptest') {
+      const p = find(el.dataset.id);
+      if (!p) return;
+      const models = p.models || [];
+      const form = modal(
+        '测试站点 ' + p.id,
+        '<div class="row">'
+        + '<label><span>模型 <span class="hint">可手输任意模型名</span></span>'
+        + '<input name="model" class="mono" list="dl-ptest" value="' + esc(models[0] || '') + '"></label>'
+        + '<label class="chk fit" style="padding-bottom:7px"><input type="checkbox" name="stream">'
+        + '<span>用流式方式测</span></label>'
+        + '</div>'
+        + '<datalist id="dl-ptest">' + models.map((m) => '<option value="' + esc(m) + '">').join('') + '</datalist>'
+        + '<div class="hint">对该站发一次最小的真实请求（约一个 token）。不计入熔断，可以反复试。</div>'
+        + '<div data-result></div>',
+        '开始测试',
+      );
+      const out = form.querySelector('[data-result]');
+      // 有意不关弹窗：改个模型名或换个流式开关，可以接着再试一次
+      onSubmit = async (f) => {
+        const model = val(f, 'model');
+        if (!model) throw new Error('请填模型名');
+        out.innerHTML = '<span class="hint">测试中…</span>';
+        try {
+          const r = await api('POST', '/api/test', {
+            provider: p.id,
+            model,
+            stream: chk(f, 'stream'),
+          });
+          const o = (r.results || [])[0];
+          if (!o) throw new Error('没有返回结果');
+          out.innerHTML = tbox(o.ok, p.id + '/' + model + '  ' + (o.status || '—') + '  ' + dur(o.ms)
+            + '  ' + (o.ok ? (o.sample || '') : (o.error || '')));
+        } catch (e) {
+          out.innerHTML = tbox(false, e && e.message ? e.message : String(e));
+        }
+      };
+      return;
+    }
     if (act === 'add') return openProvider(null, 'create');
     if (act === 'edit') return openProvider(find(el.dataset.id), 'edit');
     if (act === 'copy') {

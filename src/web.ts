@@ -14,7 +14,7 @@
  *    提交时用 `__keep__` 哨兵表示「不动原值」。
  */
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -876,7 +876,14 @@ function handleSettings(method: string, body: Rec | undefined, api: AdminApi): R
  * 面板外壳
  * ------------------------------------------------------------------ */
 
+/**
+ * 面板 HTML 缓存。
+ *
+ * 必须按 mtime 失效，不能只读一次：升级聚盒之后，已经跑着的 serve 进程
+ * 会一直吐旧页面 —— 表现为「功能明明加了却找不到入口」，极难排查。
+ */
 let cachedUi: string | undefined;
+let cachedUiMtime = -1;
 
 const FALLBACK_UI = `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -896,11 +903,20 @@ code{background:#22262d;padding:.15em .4em;border-radius:4px}
  * 否则登录框都没地方弹。页面里没有任何数据，只是一段等待密钥的壳。
  */
 export function uiPage(): Response {
-  if (cachedUi === undefined) {
+  const file = join(dirname(fileURLToPath(import.meta.url)), 'web', 'ui.html');
+  let mtime = -1;
+  try {
+    mtime = statSync(file).mtimeMs;
+  } catch {
+    mtime = -1;
+  }
+  if (cachedUi === undefined || mtime !== cachedUiMtime) {
     try {
-      cachedUi = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'web', 'ui.html'), 'utf8');
+      cachedUi = mtime === -1 ? FALLBACK_UI : readFileSync(file, 'utf8');
+      cachedUiMtime = mtime;
     } catch {
       cachedUi = FALLBACK_UI;
+      cachedUiMtime = -1;
     }
   }
   return new Response(cachedUi, {
