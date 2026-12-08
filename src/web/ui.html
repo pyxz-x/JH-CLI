@@ -14,25 +14,38 @@
    三层表面 + 三级文本 + 语义色，尺度全部走变量，改一处全站生效。
    ========================================================================== */
 :root{
-  --bg:#0b0d11;
-  --surface:#12151b;
-  --surface-2:#181c24;
-  --surface-3:#1f242e;
-  --border:#262b36;
-  --border-strong:#343b49;
+  /* 三层表面：每两级之间都要能看出分界 —— 曾经 surface-2/bg 只有 1.14:1，
+     按钮填充几乎与页面同色，看起来像一段普通文字。 */
+  --bg:#0d1117;
+  --surface:#151b24;
+  --surface-2:#1d2532;
+  --surface-3:#252e3d;
+  --border:#39445a;        /* 面板/表格分隔：约 1.9:1，够看出分界又不吵 */
+  --border-strong:#607190; /* 可交互构件边界：最差底色（surface-2）上也要 3:1 以上 */
 
-  --fg:#e9ecf2;
-  --fg-dim:#98a1b1;
-  --fg-faint:#6a7280;
+  /* 三级文本：全部按 WCAG AA 4.5:1 反推。
+     曾经 fg-faint 只有 3.52:1，.hint/.empty/.badge.off 全部读不清。 */
+  --fg:#edf1f7;
+  --fg-dim:#a9b3c5;
+  --fg-faint:#8f99ab;
 
-  --accent:#5b9dff;
-  --accent-soft:#1b2a44;
-  --accent-on:#08111f;
+  --accent:#6aa8ff;
+  --accent-soft:#1d2c47;
+  --accent-on:#0a1424;
 
-  --ok:#3fb950;   --ok-bg:#0e2a18;   --ok-line:#226b3a;
-  --warn:#d9a521; --warn-bg:#2b2310; --warn-line:#6d5a1e;
-  --err:#f85149;  --err-bg:#2c1517;  --err-line:#7d2c29;
-  --info:#a78bfa; --info-bg:#1e1a2e; --info-line:#4d4079;
+  --ok:#4ac763;   --ok-bg:#0f2c1a;   --ok-line:#2b7a45;
+  --warn:#e0ae2b; --warn-bg:#2e2611; --warn-line:#77621f;
+  --err:#ff6b62;  --err-bg:#2f1618;  --err-line:#8a3230;
+  --info:#b39bfc; --info-bg:#201b31; --info-line:#54457f;
+
+  /* 交互态与提示前景：这些值原先硬编码在规则里，改主色时不会跟着变，
+     也从来没被测过对比度。全部收进 token。 */
+  --surface-4:#2d3746;      /* 悬停填充 */
+  --border-hover:#6d7f9e;
+  --accent-hover:#82b7ff;
+  --bg-overlay:rgba(13,17,23,.88);
+  --err-fg:#ffd0cc;
+  --warn-fg:#f5dfa5;
 
   --r-xs:5px; --r-sm:7px; --r:10px; --r-lg:14px;
   --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:24px;
@@ -40,7 +53,7 @@
   --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
   --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",
          "Microsoft YaHei",sans-serif;
-  --shadow:0 1px 2px rgba(0,0,0,.4),0 8px 24px -12px rgba(0,0,0,.6);
+  --shadow:0 1px 3px rgba(0,0,0,.5),0 10px 28px -14px rgba(0,0,0,.7);
 }
 *{box-sizing:border-box}
 /* hidden 属性必须真的能藏住东西。浏览器对 [hidden] 的默认样式来自 UA 样式表，
@@ -70,7 +83,7 @@ a:hover{text-decoration:underline}
 #login p{margin:0;color:var(--fg-dim);font-size:13px}
 
 /* ---------- 骨架 ---------- */
-header{position:sticky;top:0;z-index:20;background:rgba(11,13,17,.86);backdrop-filter:blur(10px);
+header{position:sticky;top:0;z-index:20;background:var(--bg-overlay);backdrop-filter:blur(10px);
   border-bottom:1px solid var(--border);padding:9px var(--s4);display:flex;align-items:center;
   gap:var(--s3);flex-wrap:wrap}
 .brand{font-weight:650;letter-spacing:.03em;font-size:15px;display:flex;align-items:center;gap:7px}
@@ -93,14 +106,14 @@ main{padding:var(--s4) var(--s4) 72px}
 .view.on{display:block}
 
 /* ---------- 控件 ---------- */
-button.btn{background:var(--surface-2);border:1px solid var(--border);border-radius:var(--r-sm);
+button.btn{background:var(--surface-3);border:1px solid var(--border-strong);border-radius:var(--r-sm);
   padding:5px 11px;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;gap:6px;
   font-size:13px;transition:background .12s,border-color .12s}
-button.btn:hover{border-color:var(--border-strong);background:var(--surface-3)}
+button.btn:hover{background:var(--surface-4);border-color:var(--border-hover)}
 button.btn:active{transform:translateY(.5px)}
 button.btn:disabled{opacity:.45;cursor:not-allowed;transform:none}
 button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-on);font-weight:600}
-button.primary:hover{background:#74adff;border-color:#74adff}
+button.primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
 button.danger{border-color:var(--err-line);color:var(--err)}
 button.danger:hover{background:var(--err-bg)}
 button.icon{padding:5px 7px}
@@ -109,10 +122,10 @@ button.link{background:none;border:0;padding:2px 5px;color:var(--fg-dim);cursor:
 button.link:hover{color:var(--fg);background:var(--surface-3);text-decoration:none}
 button.link.danger:hover{color:var(--err);background:var(--err-bg)}
 
-input,select,textarea{background:var(--bg);border:1px solid var(--border);border-radius:var(--r-sm);
+input,select,textarea{background:var(--bg);border:1px solid var(--border-strong);border-radius:var(--r-sm);
   padding:6px 9px;width:100%;color:var(--fg);transition:border-color .12s,box-shadow .12s}
 select{cursor:pointer}
-input:hover,select:hover,textarea:hover{border-color:var(--border-strong)}
+input:hover,select:hover,textarea:hover{border-color:var(--border-hover)}
 input:focus,select:focus,textarea:focus{border-color:var(--accent);outline:0}
 textarea{font-family:var(--mono);font-size:12px;resize:vertical}
 input::placeholder,textarea::placeholder{color:var(--fg-faint)}
@@ -149,7 +162,7 @@ td.trunc{max-width:300px;overflow:hidden;text-overflow:ellipsis}
   font-size:11px;line-height:1.7;border:1px solid var(--border);background:var(--surface-2);
   color:var(--fg-dim);white-space:nowrap}
 .badge.on{color:var(--ok);border-color:var(--ok-line);background:var(--ok-bg)}
-.badge.off{color:var(--fg-faint)}
+.badge.off{color:var(--fg-dim);border-color:var(--border-strong)}
 .badge.err{color:var(--err);border-color:var(--err-line);background:var(--err-bg)}
 .badge.warn{color:var(--warn);border-color:var(--warn-line);background:var(--warn-bg)}
 .badge.oa{color:var(--ok);border-color:var(--ok-line)}
@@ -170,7 +183,7 @@ td.trunc{max-width:300px;overflow:hidden;text-overflow:ellipsis}
 .tgt{font-family:var(--mono);font-size:12px;border:1px solid var(--border);background:var(--surface-2);
   border-radius:var(--r-xs);padding:2px 8px;display:inline-flex;align-items:center;gap:5px}
 .tgt.fb{border-color:var(--warn-line);color:var(--warn);background:var(--warn-bg)}
-.tgt i{font-style:normal;color:var(--fg-faint)}
+.tgt i{font-style:normal;color:var(--fg-dim);opacity:.9}
 .tgt.ban{border-color:var(--err-line);color:var(--err);background:var(--err-bg);text-decoration:line-through}
 .arrow{color:var(--fg-faint)}
 
@@ -244,9 +257,9 @@ details .body{display:grid;gap:11px;padding-top:11px}
   display:flex;align-items:flex-start;gap:8px}
 .toast.ok{border-color:var(--ok-line);background:var(--ok-bg)}
 .toast.ok .i{color:var(--ok)}
-.toast.err{border-color:var(--err-line);background:var(--err-bg);color:#ffc4c0}
+.toast.err{border-color:var(--err-line);background:var(--err-bg);color:var(--err-fg)}
 .toast.err .i{color:var(--err)}
-.toast.warn{border-color:var(--warn-line);background:var(--warn-bg);color:#f0d38a}
+.toast.warn{border-color:var(--warn-line);background:var(--warn-bg);color:var(--warn-fg)}
 .toast.warn .i{color:var(--warn)}
 .keybox{font-family:var(--mono);font-size:13px;background:var(--bg);border:1px solid var(--border-strong);
   border-radius:var(--r-sm);padding:12px;word-break:break-all;user-select:all}
