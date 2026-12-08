@@ -122,6 +122,24 @@ test('面板 HTML 按 mtime 失效 —— 升级后不重启也能拿到新页�
   }
 });
 
+test('上游「测试」弹窗用下拉选模型，不是自由输入', () => {
+  const html = readFileSync(join(import.meta.dirname, '../src/web/ui.html'), 'utf8');
+  const start = html.indexOf("act === 'ptest'");
+  const end = html.indexOf("if (act === 'add') return openProvider(null, 'create');");
+  assert.ok(start > 0 && end > start, '找不到 ptest 分支');
+  const block = html.slice(start, end);
+
+  // 用户明确要求：模型从该站已有的模型里挑，不该让人手打
+  assert.match(block, /<select name="model"/, '必须是下拉');
+  assert.ok(!/<input[^>]*name="model"/.test(block), '不该是自由输入框');
+  assert.match(block, /modelOptions\(p\)/, '选项要来自「该站有的模型」');
+  assert.match(block, /data-pullmodels/, '下拉为空时要有拉取该站模型的出路');
+
+  // 「该站有的模型」= 声明的 + 路由实际引用过的
+  assert.match(html, /function providerTestModels/, '缺少该站模型集合的取法');
+  assert.match(html, /t\.provider === p\.id/, '路由引用过的模型也要算进去');
+});
+
 test('面板外壳不鉴权也能取到，且是真 HTML', async () => {
   const h = await bringUp();
   try {

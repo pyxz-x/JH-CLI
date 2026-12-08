@@ -572,6 +572,29 @@ function renderRouteTest(alias) {
   return '<div class="rtest">' + head + lines + '</div>';
 }
 
+const optionHtml = (m) => '<option value="' + esc(m) + '">' + esc(m) + '</option>';
+
+/**
+ * 一个上游「有的」模型，供测试时下拉选择。
+ *
+ * 取两处的并集：该站声明的 models，以及路由里实际指向它的模型 ——
+ * 后者常常没被声明过，但它确实在被使用，不给出来就测不到。
+ */
+function providerTestModels(p) {
+  const out = new Set(p.models || []);
+  for (const r of S.routes) {
+    for (const t of r.targets) if (t.provider === p.id) out.add(t.model);
+  }
+  return [...out].filter(Boolean).sort((a, b) => a.localeCompare(b));
+}
+
+function modelOptions(p) {
+  const models = providerTestModels(p);
+  return models.length
+    ? models.map(optionHtml).join('')
+    : '<option value="">（该站还没有可用模型 —— 点右边拉取）</option>';
+}
+
 const tbox = (ok, text) =>
   '<div class="rtest" style="border:1px solid var(--line);border-radius:8px">'
   + '<span class="fl ' + (ok ? 'ok' : 'bad') + '">' + esc(text) + '</span></div>';
@@ -1002,25 +1025,55 @@ document.addEventListener('click', async (ev) => {
     if (act === 'ptest') {
       const p = find(el.dataset.id);
       if (!p) return;
-      const models = p.models || [];
       const form = modal(
         '测试站点 ' + p.id,
         '<div class="row">'
-        + '<label><span>模型 <span class="hint">可手输任意模型名</span></span>'
-        + '<input name="model" class="mono" list="dl-ptest" value="' + esc(models[0] || '') + '"></label>'
+        + '<label><span>模型 <span class="hint">从该站已有的模型里选</span></span>'
+        + '<select name="model" data-models>' + modelOptions(p) + '</select></label>'
+        + '<button type="button" class="btn fit" data-pullmodels>拉取该站模型</button>'
         + '<label class="chk fit" style="padding-bottom:7px"><input type="checkbox" name="stream">'
         + '<span>用流式方式测</span></label>'
         + '</div>'
-        + '<datalist id="dl-ptest">' + models.map((m) => '<option value="' + esc(m) + '">').join('') + '</datalist>'
         + '<div class="hint">对该站发一次最小的真实请求（约一个 token）。不计入熔断，可以反复试。</div>'
         + '<div data-result></div>',
         '开始测试',
       );
+      const sel = form.querySelector('[data-models]');
       const out = form.querySelector('[data-result]');
-      // 有意不关弹窗：改个模型名或换个流式开关，可以接着再试一次
+
+      // 列表里没有想要的模型时，直接从上游拉一份回来补进下拉
+      form.addEventListener('click', async (ev) => {
+        const btn = ev.target.closest('[data-pullmodels]');
+        if (!btn) return;
+        ev.preventDefault();
+        const old = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '拉取中…';
+        try {
+          const r = await api('POST', '/api/probe', { id: p.id });
+          const res = (r.results || [])[0];
+          if (!res || !res.ok) throw new Error((res && res.error) || '拉取失败');
+          const known = [...new Set([...sel.options].map((o) => o.value).concat(res.models || []))]
+            .filter(Boolean)
+            .sort((a, b) => a.localeCompare(b));
+          const keep = sel.value;
+          sel.innerHTML = known.map((m) => optionHtml(m)).join('');
+          if (known.includes(keep)) sel.value = keep;
+          toast(res.models && res.models.length
+            ? '拉到 ' + res.models.length + ' 个模型，已加入下拉（尚未写入该站配置）'
+            : '连通了，但该站没返回模型列表', (res.models || []).length ? 'ok' : 'warn', 4500);
+        } catch (e) {
+          fail(e);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = old;
+        }
+      });
+
+      // 有意不关弹窗：换个模型或换个流式开关，可以接着再试一次
       onSubmit = async (f) => {
         const model = val(f, 'model');
-        if (!model) throw new Error('请填模型名');
+        if (!model) throw new Error('先选一个模型；下拉里没有就点「拉取该站模型」');
         out.innerHTML = '<span class="hint">测试中…</span>';
         try {
           const r = await api('POST', '/api/test', {
