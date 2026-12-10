@@ -46,35 +46,56 @@ async function runCli(args: string[], home: string): Promise<{ code: number | nu
   return { code, out, err };
 }
 
-/** 起一个不会自己退出的 serve，返回句柄。 */
-async function startServe(home: string, port: number) {
-  const p = spawn(process.execPath, [CLI, 'serve', '--host', '127.0.0.1', '--port', String(port)], {
-    cwd: REPO,
-    env: { ...process.env, JUHE_HOME: home, NO_COLOR: '1' },
-  });
-  let out = '';
-  let err = '';
-  p.stdout.on('data', (d) => { out += d.toString(); });
-  p.stderr.on('data', (d) => { err += d.toString(); });
+/**
+ * 起一个不会自己退出的 serve，返回句柄。
+ *
+ * `freePort()` 是「先探一个空闲端口、关掉、再交给子进程用」——这中间有个
+ * 天然竞态：node --test 默认并行跑多个测试文件，探到的端口在我方子进程真正
+ * 绑定之前，可能已经被别的测试抢走，于是子进程 EADDRINUSE 直接退出，
+ * 表现为一条和被测逻辑毫无关系的假失败（实测约十次一遇）。
+ *
+ * 所以这里自己挑端口、并重试：只有「起来了」或「端口被占」才重来，
+ * 别的错误照旧立刻上报，免得把真 bug 重试成绿灯。
+ */
+async function startServe(home: string) {
+  const attempts: string[] = [];
+  for (let i = 0; i < 5; i += 1) {
+    const port = await freePort();
+    const p = spawn(process.execPath, [CLI, 'serve', '--host', '127.0.0.1', '--port', String(port)], {
+      cwd: REPO,
+      env: { ...process.env, JUHE_HOME: home, NO_COLOR: '1' },
+    });
+    let out = '';
+    let err = '';
+    p.stdout.on('data', (d) => { out += d.toString(); });
+    p.stderr.on('data', (d) => { err += d.toString(); });
 
-  // 等它打印 listening；超时就当作起不来
-  const deadline = Date.now() + 8000;
-  while (!/listening on/.test(out) && Date.now() < deadline) {
-    if (p.exitCode !== null) break;
-    await new Promise((r) => setTimeout(r, 80));
+    // 等它打印 listening；超时就当作起不来
+    const deadline = Date.now() + 8000;
+    while (!/listening on/.test(out) && Date.now() < deadline) {
+      if (p.exitCode !== null) break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+
+    const occupied = /EADDRINUSE|address already in use/i.test(err);
+    if (!occupied || /listening on/.test(out)) {
+      return {
+        proc: p,
+        port,
+        attempts,
+        get out() { return out; },
+        get err() { return err; },
+        async close() {
+          if (p.exitCode === null) {
+            p.kill('SIGTERM');
+            await once(p, 'exit').catch(() => undefined);
+          }
+        },
+      };
+    }
+    attempts.push(String(port));
   }
-
-  return {
-    proc: p,
-    get out() { return out; },
-    get err() { return err; },
-    async close() {
-      if (p.exitCode === null) {
-        p.kill('SIGTERM');
-        await once(p, 'exit').catch(() => undefined);
-      }
-    },
-  };
+  throw new Error(`连续 5 个端口都被占用（${attempts.join(', ')}），无法启动 serve`);
 }
 
 /* ------------------------------------------------------------------ *
@@ -87,8 +108,8 @@ test('juhe serve 在没有上游时也必须能启动 —— 面板才是第一�
   assert.equal(init.code, 0, init.err);
   assert.match(init.out, /监听 0\.0\.0\.0:28080/);
 
-  const port = await freePort();
-  const s = await startServe(home, port);
+  const s = await startServe(home);
+  const port = s.port;
   try {
     // 旧行为：这里会直接退出并打印「没有任何上游」
     assert.equal(s.proc.exitCode, null, `serve 不应退出。stdout=${s.out} stderr=${s.err}`);
@@ -123,8 +144,8 @@ test('juhe init 之后立刻 serve：0 上游 + key 鉴权这个组合不会把�
   assert.equal(cfg.auth, 'key');
   assert.equal(cfg.keys.length, 1, 'init 应当自动签发一把密钥');
 
-  const port = await freePort();
-  const s = await startServe(home, port);
+  const s = await startServe(home);
+  const port = s.port;
   try {
     assert.equal(s.proc.exitCode, null, `serve 不应退出。${s.err}`);
     // 面板里新建上游 → 立刻能服务，这就是「先起服务再配置」的完整闭环

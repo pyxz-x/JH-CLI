@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { startMock } from './mock-upstream.mjs';
+import { readRequestLogs } from '../src/log.ts';
 import { startServer } from '../src/server.ts';
 import type { Config } from '../src/types.ts';
 
@@ -169,11 +170,15 @@ async function bringUp(overrides = {}) {
     ...overrides,
   };
 
-  const server = await startServer({ cfg, log: () => {} });
+  // 日志必须落到临时目录：JUHE_HOME 是模块加载时定死的常量，改不了，
+  // 所以走 ServeOptions.logDir 注入 —— 绝不能让测试碰到用户真实的 ~/.juhe/logs
+  const logDir = mkdtempSync(join(tmpdir(), 'juhe-logs-'));
+  const server = await startServer({ cfg, log: () => {}, watchConfig: false, logDir });
   return {
     cfg,
     mock,
     server,
+    logDir,
     url: server.url,
     async close() {
       await server.close();
@@ -1026,6 +1031,39 @@ test('协议只认路径，不认请求头：用 x-api-key 打 /v1/chat/completi
     assert.equal(json.id, 'chatcmpl-mock', 'id 应为上游原样透传，而不是被转换器重写的');
     assert.match(json.choices[0].message.content, /echo: hi/);
     assert.equal(json.usage.prompt_tokens, 17);
+  } finally {
+    await h.close();
+  }
+});
+
+test('未知端点也会写日志 —— 用户能自己查出是哪个客户端打的什么路径', async () => {
+  // 以前这条分支直接 return，一条记录都不留：客户端报 404 时，
+  // 用户在 `juhe logs` 里什么都看不到，只能干瞪眼。
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/chat/completion`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(res.status, 404);
+    const body = await res.json();
+    assert.match(body.error.message, /未知端点 \/chat\/completion/);
+    // 文案要顺手把「base 写到根也行」讲清楚，省得用户再猜一次
+    assert.match(body.error.message, /base URL/);
+
+    // 日志是流式落盘的，写完到可见之间有一小段异步间隙 —— 必须轮询等待，
+    // 直接读会偶发地什么都读不到（实测约八次一遇，标准的假失败）。
+    let logs: ReturnType<typeof readRequestLogs> = [];
+    for (let i = 0; i < 40; i += 1) {
+      logs = readRequestLogs(1, h.logDir);
+      if (logs.some((l) => l.path === '/chat/completion' && l.status === 404)) break;
+      await sleep(50);
+    }
+    const hit = logs.find((l) => l.path === '/chat/completion' && l.status === 404);
+    assert.ok(hit, `未知端点必须进日志，实际：${JSON.stringify(logs.map((l) => l.path))}`);
+    assert.equal(hit.error, '未知端点 /chat/completion');
+    assert.ok(hit.ip, '要记来源 IP，才能定位是哪个客户端打错了');
   } finally {
     await h.close();
   }

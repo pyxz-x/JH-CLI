@@ -102,6 +102,24 @@ node bin/juhe.mjs init --force --host 127.0.0.1   # 回环地址不生成密钥�
 node bin/juhe.mjs serve --host 127.0.0.1
 ```
 
+### 排查客户端报 404
+
+客户端报 `404 未知端点 /xxx` 时，先看日志 —— **未知端点现在也会记录**：
+
+```bash
+juhe logs -v          # 面板「日志」tab 同源
+```
+
+会记下原始路径、来源 IP、客户端 key。最常见的两种原因：
+
+1. **base URL 写到根、客户端拼 `/chat/completions`** —— 现在会自动归一，不再报错。
+2. **服务没重启** —— Node 不热重载 JS 模块。改了配置不用重启（热重载），
+   但**升级 juhe 之后必须 `pm2 restart juhe`**，否则跑的还是旧代码。
+
+```bash
+pm2 restart juhe && curl -s localhost:28080/health
+```
+
 ### 路径自适应
 
 客户端写 base URL 的方式千奇百怪，网关自己认。以下写法全部等价，都能落到同一个端点：

@@ -92,7 +92,16 @@ export interface ServeOptions {
   idleTimeoutMs?: number;
   /** 是否监听配置文件改动并热重载（默认开）。 */
   watchConfig?: boolean;
+  /** 控制台输出的去向（默认 stdout）。 */
   log?: (line: string) => void;
+  /**
+   * 请求日志的落盘目录（默认 `$JUHE_HOME/logs`）。
+   *
+   * 之所以留这个口子：`JUHE_HOME` 是模块加载时定死的常量，测试没法在运行期改，
+   * 于是「断言请求确实写进了日志」这件事只能靠注入目录来做 —— 否则读的会是
+   * 用户真实的 `~/.juhe/logs`，那是绝不能被测试碰的东西。
+   */
+  logDir?: string;
 }
 
 const MAX_BODY = 64 * 1024 * 1024;
@@ -301,7 +310,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   // cfg 有意用 let：配置文件热重载时整个替换引用，所有闭包立即看到新值。
   let cfg = opts.cfg;
   const say = opts.log ?? ((line: string) => process.stdout.write(`${line}\n`));
-  const log = createLog();
+  const log = createLog(opts.logDir);
   const limiters = new LimiterRegistry();
   const pingAfterMs = opts.pingAfterMs ?? 15_000;
   const idleTimeoutMs = opts.idleTimeoutMs ?? 180_000;
@@ -763,13 +772,29 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     // ---- 选 adapter ----
     const adapter = adapterForPath(path);
     if (!adapter) {
+      // 未知端点**必须也写日志**。以前这条分支直接返回，什么记录都不留 ——
+      // 客户端报「404 未知端点 /chat/completions」时，用户在自己的
+      // `juhe logs` 里什么都看不到，根本没法自查是哪个客户端、打的什么路径。
+      // 原始路径一并记下：归一化后认不出来的，往往问题就出在原始写法上。
+      log.request({
+        ts: startedAt,
+        // 记**原始**路径：404 场景下客户端到底发了什么才是最关键的线索。
+        // 归一后仍认不出来时，问题几乎总出在原始写法上。
+        path: rawPath,
+        alias: '',
+        provider: '',
+        model: '',
+        status: 404,
+        ms: Date.now() - startedAt,
+        stream: false,
+        client: key === 'anonymous' ? undefined : key === 'admin' ? 'admin' : key.name,
+        ip: clientIp(req),
+        attempts: 0,
+        error: `未知端点 ${rawPath}${rawPath === path ? '' : `（归一后 ${path}）`}`,
+      });
       await sendResponse(
         res,
-        errorResponse(
-          404,
-          `未知端点 ${path}。可用：/v1/messages, /v1/messages/count_tokens, /v1/chat/completions, /v1/models, /v1/embeddings, /health, /stats`,
-          protocol,
-        ),
+        errorResponse(404, unknownEndpointMessage(rawPath, path), protocol),
         { protocol },
       );
       return;
@@ -1498,6 +1523,20 @@ function summarizeFailures(alias: string, failures: AttemptRecord[], cfg: Config
     );
   }
   return out.join('\n');
+}
+
+/** 未知端点的提示：把「客户端写的」与「网关认识的」都摆出来，便于自查。 */
+function unknownEndpointMessage(rawPath: string, canonical: string): string {
+  const bits = [`未知端点 ${rawPath}。`];
+  if (rawPath !== canonical) {
+    bits.push(`归一后是 ${canonical}，但这个也不是可用端点。`);
+  }
+  bits.push(
+    '可用：/v1/messages（Anthropic 协议）、/v1/chat/completions、/v1/embeddings、' +
+      '/v1/responses、/v1/models（OpenAI 协议）、/health、/stats。' +
+      'base URL 写到根或写到 /v1 都可以，网关会自己归一。',
+  );
+  return bits.join('');
 }
 
 function modelNotFoundMessage(cfg: Config, requested: string): string {
