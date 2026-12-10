@@ -211,6 +211,27 @@ test('换端口后密钥不能丢，且不该在屏幕上暴露', () => {
   assert.match(mask, /shownPort/, '可见文本应展示端口而非完整地址');
 });
 
+test('路由的可用候选数必须跟着上游启停走', () => {
+  // 用户要求：上游停用后，路由要与之同步。
+  // 运行时本来就会跳过停用的上游（router 里 enabled===false → undefined），
+  // 但界面若还显示「3 个候选」，用户会以为有三条路可走，实际只有一条。
+  assert.match(HTML, /route\.__live/, '路由行要算出此刻真正可走的候选数');
+  assert.match(
+    HTML,
+    /p\.enabled === false\) return false/,
+    '停用的上游不该算作可用候选',
+  );
+  assert.match(HTML, /全部不可用/, '全部候选都不可用时必须有明确提示');
+  assert.match(HTML, /'可用 ' \+ live \+ ' \/ ' \+ total/, '部分不可用时要显示 可用 N / 总 M');
+
+  // 所属上游要区分三种状态：停用 / 正在被这条路由使用 / 可用但没用到
+  assert.match(HTML, /used\.has\(id\)/, '要标出「被这条路由使用」的上游');
+  assert.match(HTML, /已停用，不会参与任何路由/, '停用的上游要有说明');
+
+  // 上游启停后，旧的实测结果必须作废（它们来自当时还能走的候选）
+  assert.match(HTML, /for \(const k of Object\.keys\(TESTS\)\) delete TESTS\[k\]/, '启停后要清掉实测缓存');
+});
+
 test('吸顶不能依赖写死的高度 —— 图标尺寸一变就会错位', () => {
   // 真实踩过：nav 原本写 top:47px 来吸在 header 下面，图标从 22px 改到 40px 后
   // header 涨到 60px，那个 47 立刻失效，页签要么被盖住要么留缝。

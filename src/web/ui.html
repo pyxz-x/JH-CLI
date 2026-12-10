@@ -789,6 +789,18 @@ function routeRows() {
   // 路由里可能出现上游没声明的模型（用户直接写了 providerId:model），也要列出来
   for (const r of S.routes) touch(r.alias).route = r;
 
+  // 候选此刻能不能真的走 —— 与运行时 router 的判定保持一致：
+  // 上游不存在、被停用、或熔断打开，都不会被派上用场。
+  for (const { route } of map.values()) {
+    if (!route) continue;
+    route.__live = route.targets.filter((t) => {
+      const p = byId.get(t.provider);
+      if (!p || p.enabled === false) return false;
+      const br = p.runtime ? p.runtime.breaker : undefined;
+      return !(br && br.state === 'open');
+    }).length;
+  }
+
   const rows = [...map.values()];
   rows.sort((a, b) => Number(!!b.route) - Number(!!a.route)
     || b.owners.length - a.owners.length
@@ -797,28 +809,54 @@ function routeRows() {
 }
 
 /** 一个上游 chip：停用/熔断/已删除都要看得出来，否则用户以为它在撑着。 */
-function ownerChip(id, p) {
+function ownerChip(id, p, cls) {
   if (!p) return '<span class="badge err" title="该上游已被删除">' + esc(id) + '</span>';
   const br = p.runtime ? p.runtime.breaker : undefined;
   if (br && br.state === 'open') {
-    return '<span class="badge err" title="熔断中">' + esc(id) + '</span>';
+    return '<span class="badge err" title="熔断中，暂不参与">' + esc(id) + '</span>';
   }
-  if (p.enabled === false) return '<span class="badge off" title="已停用">' + esc(id) + '</span>';
-  return '<span class="badge">' + esc(id) + '</span>';
+  if (p.enabled === false) {
+    return '<span class="badge off" title="已停用，不会参与任何路由">' + esc(id) + '</span>';
+  }
+  if (cls === ' used') {
+    return '<span class="badge on" title="该路由正在使用">' + esc(id) + '</span>';
+  }
+  return '<span class="badge" title="可用，但这条路由没用到它">' + esc(id) + '</span>';
 }
 
 function renderRoutes(banners) {
   const { rows, byId } = routeRows();
 
   const body = rows.map(({ model, owners, route }) => {
+    const used = new Set((route ? route.targets : []).map((t) => t.provider));
     const chain = owners.length
-      ? '<span class="owners">' + owners.map((id) => ownerChip(id, byId.get(id))).join('') + '</span>'
+      ? '<span class="owners">'
+        + owners.map((id) => {
+          const p = byId.get(id);
+          const off = !p || p.enabled === false;
+          // 三种状态要分清：能用且被路由使用 / 能用但没被路由使用 / 停用或已删除
+          const cls = off ? ' off' : used.has(id) ? ' used' : '';
+          return ownerChip(id, p, cls);
+        }).join('')
+        + '</span>'
       : '<span class="hint">—</span>';
 
-    const routeCell = route
-      ? '<span class="badge on">' + (route.strategy === 'priority' ? '按顺序' : '加权分摊') + '</span>'
-        + '<span class="num" style="margin-left:7px">' + route.targets.length + ' 个候选</span>'
-      : '<span class="hint">未配置</span>';
+    const routeCell = (() => {
+      if (!route) return '<span class="hint">未配置</span>';
+      const total = route.targets.length;
+      const live = route.__live || 0;
+      const strat = '<span class="badge">'
+        + (route.strategy === 'priority' ? '按顺序' : '加权分摊') + '</span>';
+      // 候选数必须反映「现在能真的走几个」：上游一停用，这里立刻跟着变，
+      // 否则用户看着「2 个候选」却总是失败，不知道是被停用的那个拖的。
+      if (live === 0) {
+        return strat + '<span class="badge err" style="margin-left:7px">'
+          + (total === 0 ? '无候选' : '全部不可用') + '</span>';
+      }
+      const cls = live < total ? 'warn' : 'on';
+      const text = live < total ? '可用 ' + live + ' / ' + total : total + ' 个候选';
+      return strat + '<span class="badge ' + cls + '" style="margin-left:7px">' + text + '</span>';
+    })();
 
     const busy = !!(route && TESTS[route.alias] && TESTS[route.alias].loading);
     const ops = route
@@ -1252,6 +1290,8 @@ function openProvider(p, mode) {
       : await api('POST', '/api/providers', body);
     (r.warnings || []).forEach((w) => toast(w, 'warn', 4200));
     toast(editing ? '已保存' : '已添加上游 ' + body.id);
+    // 上游改动（停用、换地址、改模型）会让既有实测结果失真
+    for (const k of Object.keys(TESTS)) delete TESTS[k];
     closeModal();
     await refresh();
   };
@@ -1529,6 +1569,8 @@ document.addEventListener('click', async (ev) => {
       const p = find(el.dataset.id);
       const r = await api('PATCH', '/api/providers/' + encodeURIComponent(p.id), { enabled: !p.enabled });
       (r.warnings || []).forEach((w) => toast(w, 'warn'));
+      // 上游的可用性变了，之前那些实测结果就不再可信（它们来自当时还能走的候选）
+      for (const k of Object.keys(TESTS)) delete TESTS[k];
       toast(p.id + (p.enabled ? ' 已停用' : ' 已启用'));
       return refresh();
     }
