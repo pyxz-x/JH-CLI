@@ -710,7 +710,10 @@ test('/v1/models：别名与上游模型同名时只列一次，并以别名形�
     assert.equal(body.data.filter((m) => m.id === 'shared-model').length, 1);
     const hit = body.data.find((m) => m.id === 'shared-model');
     assert.equal(hit.kind, 'alias', '同名时应以别名形态出现（请求走别名）');
-    assert.equal(hit.owned_by, 'juhe');
+    // owned_by 现在给的是「这个别名背后还有哪些能用的上游」——
+    // 比笼统的 "juhe" 有用：客户端一眼看出这个模型有几个站撑着
+    assert.equal(hit.owned_by, 'a');
+    assert.deepEqual(hit.owners, ['a']);
   } finally {
     await h.close();
   }

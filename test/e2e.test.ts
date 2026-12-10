@@ -855,6 +855,75 @@ test('反过来：配置里没写 UA 时，仍要尽量透传客户端的（不�
 });
 
 /* ------------------------------------------------------------------ *
+ * 4d. 路径自适应：客户端 base URL 各种写法都要能通
+ * ------------------------------------------------------------------ */
+
+test('路径自适应：缺 /v1、多一层 /v1、带自定义前缀，都落到同一个端点', async () => {
+  const h = await bringUp();
+  try {
+    const send = (path: string) =>
+      fetch(`${h.url}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'gpt', messages: [{ role: 'user', content: 'hi' }] }),
+      });
+
+    // 用户实测过的那条：base 填到根、客户端拼 /chat/completions → 曾经 404
+    for (const path of [
+      '/v1/chat/completions',
+      '/chat/completions',
+      '/v1/v1/chat/completions',
+      '/openai/v1/chat/completions',
+      '/some/prefix/chat/completions',
+    ]) {
+      const res = await send(path);
+      const text = await res.text();
+      assert.equal(res.status, 200, `${path} 应当能通，实际 ${res.status}：${text}`);
+      assert.match(JSON.parse(text).choices[0].message.content, /echo: hi/);
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('路径自适应不能掩盖拼错：/chat/completion 仍然 404', async () => {
+  const h = await bringUp();
+  try {
+    // 注意 /v2/chat/completions **能通**：客户端把 base 写成 /v2 也该自适应。
+    // 真正该 404 的是端点名拼错，不是版本段不同。
+    for (const path of ['/chat/completion', '/v1/chat/completion', '/v1/chat/completionss']) {
+      const res = await fetch(`${h.url}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'gpt', messages: [{ role: 'user', content: 'x' }] }),
+      });
+      assert.equal(res.status, 404, `${path} 拼错了就该 404，不能自适应成有效请求`);
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('路径自适应：/models 与 /v1/models 等价，管理接口不受影响', async () => {
+  const h = await bringUp();
+  try {
+    for (const path of ['/models', '/v1/models']) {
+      const res = await fetch(`${h.url}${path}`);
+      assert.equal(res.status, 200, path);
+      const body = await res.json();
+      assert.ok(Array.isArray(body.data), path);
+    }
+    // /api/* 绝不能被当成上游端点（auth=none 的测试配置下应正常返回状态）
+    const st = await (await fetch(`${h.url}/api/state`)).json();
+    assert.ok(st.providers !== undefined, '/api/state 应正常返回');
+    // 探活端点也不参与归一
+    assert.equal((await fetch(`${h.url}/health`)).status, 200);
+  } finally {
+    await h.close();
+  }
+});
+
+/* ------------------------------------------------------------------ *
  * 5. 鉴权 / 模型列表 / 路由解析
  * ------------------------------------------------------------------ */
 
@@ -957,6 +1026,40 @@ test('协议只认路径，不认请求头：用 x-api-key 打 /v1/chat/completi
     assert.equal(json.id, 'chatcmpl-mock', 'id 应为上游原样透传，而不是被转换器重写的');
     assert.match(json.choices[0].message.content, /echo: hi/);
     assert.equal(json.usage.prompt_tokens, 17);
+  } finally {
+    await h.close();
+  }
+});
+
+test('/v1/models 只返回此刻可用的模型：候选全停用/删除的别名不列', async () => {
+  const h = await bringUp();
+  try {
+    const list = async () => {
+      const res = await fetch(`${h.url}/v1/models`, { headers: { authorization: 'Bearer x' } });
+      return (await res.json()).data.map((m: { id: string }) => m.id);
+    };
+
+    // 'sonnet' 的候选只有 oai；'all-dead' 的候选是 oai + dead
+    const before = await list();
+    assert.ok(before.includes('sonnet'), '停用前应当可见');
+    assert.ok(before.includes('all-dead'));
+
+    // 直接改内存里的配置（热重载读的是磁盘，测试里直接操作源对象更可靠）
+    const oai = h.cfg.providers.find((p) => p.id === 'oai')!;
+    const anth = h.cfg.providers.find((p) => p.id === 'anth')!;
+    oai.enabled = false;
+    anth.enabled = false;
+
+    const after = await list();
+    // 候选全被停用的别名必须消失 —— 列出来只会让用户在客户端里选到一个必然失败的模型
+    assert.ok(!after.includes('sonnet'), `sonnet 唯一候选是 oai，停用后不该再列出：${after.join(', ')}`);
+    assert.ok(!after.includes('claude-native'), `claude-native 唯一候选是 anth，同上：${after.join(', ')}`);
+    // 而 all-dead 还有另一个上游（dead）在启用，所以它必须保留
+    assert.ok(after.includes('all-dead'), `仍有可用候选的别名不该消失：${after.join(', ')}`);
+
+    oai.enabled = true;
+    anth.enabled = true;
+    assert.ok((await list()).includes('sonnet'), '恢复后应当回来');
   } finally {
     await h.close();
   }

@@ -843,19 +843,14 @@ function renderRoutes(banners) {
 
     const routeCell = (() => {
       if (!route) return '<span class="hint">未配置</span>';
-      const total = route.targets.length;
-      const live = route.__live || 0;
       const strat = '<span class="badge">'
         + (route.strategy === 'priority' ? '按顺序' : '加权分摊') + '</span>';
-      // 候选数必须反映「现在能真的走几个」：上游一停用，这里立刻跟着变，
-      // 否则用户看着「2 个候选」却总是失败，不知道是被停用的那个拖的。
-      if (live === 0) {
-        return strat + '<span class="badge err" style="margin-left:7px">'
-          + (total === 0 ? '无候选' : '全部不可用') + '</span>';
-      }
-      const cls = live < total ? 'warn' : 'on';
-      const text = live < total ? '可用 ' + live + ' / ' + total : total + ' 个候选';
-      return strat + '<span class="badge ' + cls + '" style="margin-left:7px">' + text + '</span>';
+      // 平时只显示策略。「可用 1 / 2」「2 个候选」这类计数是噪音 ——
+      // 表格本来就有几行、候选也就在「所属上游」列里一个个列着。
+      // 只有**一个能用的都没有**时才必须出声，否则用户看不出这条路由已经废了。
+      if ((route.__live || 0) > 0) return strat;
+      return strat + '<span class="badge err" style="margin-left:7px">'
+        + (route.targets.length === 0 ? '无候选' : '全部不可用') + '</span>';
     })();
 
     const busy = !!(route && TESTS[route.alias] && TESTS[route.alias].loading);

@@ -388,14 +388,19 @@ export async function dispatch(opts: DispatchOptions): Promise<DispatchOutcome> 
  * ------------------------------------------------------------------ */
 
 /**
- * 汇总所有可被客户端请求的模型名。
+ * 汇总所有**此刻真的能用**的模型名。
  *
  * 这是「收口」的对外投影：客户端 `GET /v1/models` 看到的就是这份清单。
- * 两条关键约束：
+ * 三条约束：
  *  1. **按 id 去重**。同一个模型常常同时挂在好几个中转上，不去重客户端下拉里
  *     就会出现多条一样的选项。
  *  2. **别名优先占位**。若某个别名恰好与某个上游声明的模型同名，客户端请求会走
- *     别名（resolveCandidates 先查路由），所以这里也只列一条并标成别名。
+ *     别名（resolveCandidates 先查路由），所以这里只列一条并标成别名。
+ *  3. **不可用的不列**。别名背后的候选全被停用/删除时，它就该从清单里消失 ——
+ *     列出来只会让用户在客户端里选到一个必然失败的模型。同样，只被停用上游
+ *     声明的模型也不列。
+ *
+ * 判定口径必须与 resolveCandidates 一致，否则清单与实际路由能力会漂移。
  */
 export interface AvailableModel {
   id: string;
@@ -408,7 +413,10 @@ export function availableModels(cfg: Config): AvailableModel[] {
   const byId = new Map<string, AvailableModel>();
 
   for (const r of cfg.routes) {
-    byId.set(r.alias, { id: r.alias, kind: 'alias', owners: [] });
+    // 别名只在「至少还有一个能用的候选」时才出现
+    const usable = candidateUsable(cfg, r.targets);
+    if (usable.length === 0) continue;
+    byId.set(r.alias, { id: r.alias, kind: 'alias', owners: usable });
   }
 
   for (const p of cfg.providers) {
@@ -425,4 +433,21 @@ export function availableModels(cfg: Config): AvailableModel[] {
   }
 
   return [...byId.values()];
+}
+
+/**
+ * 从一组 target 里挑出此刻真能走的那些上游 id。
+ *
+ * 「能走」= 上游存在且未被停用。熔断是**临时**状态（冷却后会自己恢复），
+ * 所以不据此把模型从清单里摘掉 —— 那样会出现「模型忽隐忽现」，
+ * 比暂时不可用更难排查。这条口径必须与 resolveCandidates 保持一致。
+ */
+function candidateUsable(cfg: Config, targets: RouteTarget[]): string[] {
+  const out: string[] = [];
+  for (const t of targets) {
+    const p = cfg.providers.find((x) => x.id === t.provider);
+    if (!p || p.enabled === false) continue;
+    if (!out.includes(p.id)) out.push(p.id);
+  }
+  return out;
 }

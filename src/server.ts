@@ -101,8 +101,72 @@ function isRec(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
-function normalizePath(p: string): string {
-  if (p.length > 1 && p.endsWith('/')) return p.replace(/\/+$/, '');
+/** 网关认识的规范端点。 */
+const KNOWN_ENDPOINTS = [
+  '/v1/chat/completions',
+  '/v1/messages/count_tokens',
+  '/v1/completions',
+  '/v1/embeddings',
+  '/v1/responses',
+  '/v1/messages',
+  '/v1/models',
+];
+
+const segs = (p: string): string[] => p.split('/').filter((x) => x.length > 0);
+
+/**
+ * 把任意写法的请求路径归一成规范端点；认不出来就原样返回。
+ *
+ * 客户端写 base URL 的方式千奇百怪，与其让人去猜「我的 base 该写到哪一层」，
+ * 不如把常见形态都归一。实测见过：
+ *   base = http://host:28080            → /chat/completions        没有 /v1
+ *   base = http://host:28080/v1         → /v1/chat/completions     正常
+ *   base = http://host:28080/v1/        → /v1/v1/chat/completions  多一层
+ *   base = http://host:28080/openai/v1  → /openai/v1/chat/...     带自定义前缀
+ *   base = http://host:28080/anthropic  → /anthropic/v1/messages
+ *
+ * 匹配方式是**按路径段尾对齐**，不是字符串 endsWith —— 后者有天然歧义：
+ * `/chat/completions` 也是 `/completions` 的后缀，用 endsWith 会让
+ * `/v1/chat/completions` 被误判成 `/v1/completions`（实测撞过）。
+ *
+ * 只对已知端点做映射，不做全局猜前缀：拼错的路径（/chat/completion）
+ * 必须继续报 404，否则会掩盖用户自己的错误。
+ */
+export function canonicalPath(raw: string): string {
+  let p = raw.replace(/\/{2,}/g, '/');
+  if (p.length > 1) p = p.replace(/\/+$/, '');
+  if (p === '' || p === '/') return '/';
+
+  // 管理接口、探活端点绝不参与归一，否则 /api/xxx 会被误认成上游端点
+  if (p.startsWith('/api/') || p === '/health' || p === '/healthz' || p === '/stats') {
+    return p;
+  }
+
+  // 折掉重复的 /v1 段：/v1/v1/chat/completions → /v1/chat/completions
+  p = p.replace(/(?:\/v1)+(?=\/)/g, '/v1');
+  if (KNOWN_ENDPOINTS.includes(p)) return p;
+
+  const got = segs(p);
+  const byLen = [...KNOWN_ENDPOINTS].sort((a, b) => segs(b).length - segs(a).length);
+
+  // 尾对齐匹配，最具体的端点先试
+  for (const ep of byLen) {
+    const t = segs(ep);
+    if (t.length <= got.length && t.join('/') === got.slice(got.length - t.length).join('/')) {
+      return ep;
+    }
+  }
+
+  // 再试「缺 /v1 的裸形态」：/chat/completions → /v1/chat/completions
+  for (const ep of byLen) {
+    const t = segs(ep);
+    if (t[0] !== 'v1') continue;
+    const bare = t.slice(1);
+    if (bare.length <= got.length && bare.join('/') === got.slice(got.length - bare.length).join('/')) {
+      return ep;
+    }
+  }
+
   return p;
 }
 
@@ -559,7 +623,9 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const startedAt = Date.now();
-    const path = normalizePath((req.url ?? '/').split('?')[0] ?? '/');
+    const rawPath = (req.url ?? '/').split('?')[0] ?? '/';
+    // 自适应客户端各种 base URL 写法；认不出来就原样用
+    const path = canonicalPath(rawPath);
     const protocol = protocolForPath(path, req);
 
     res.setHeader('access-control-allow-origin', '*');
