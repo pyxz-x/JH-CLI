@@ -121,6 +121,15 @@ async function bringUp(overrides = {}) {
         ],
       },
       {
+        // 站自己挂了、却被包成 400（实测 xingchi 的原文）
+        alias: 'self-fail',
+        strategy: 'priority',
+        targets: [
+          { provider: 'oai', model: 'mock-selffail' },
+          { provider: 'oai', model: 'mock-echo' },
+        ],
+      },
+      {
         alias: 'dead-endpoint',
         strategy: 'priority',
         targets: [
@@ -664,6 +673,23 @@ test('400「本站已停用 /v1/chat/completions，请改用 /v1/responses」也
     });
     assert.equal(res.status, 200, await res.clone().text());
     assert.match((await res.json()).choices[0].message.content, /echo: y/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('400「Upstream request failed」= 站自己挂了，必须换站（实测原文）', async () => {
+  // xingchi 在模型正常可用时偶发返回这个 400，同一请求稍后重试就成功。
+  // 文本里没有任何指向请求本身的信息，所以不该算成调用方的错。
+  const h = await bringUp();
+  try {
+    const res = await fetch(`${h.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'self-fail', messages: [{ role: 'user', content: 'z' }] }),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    assert.match((await res.json()).choices[0].message.content, /echo: z/, '应当换到还在的那一站');
   } finally {
     await h.close();
   }

@@ -64,6 +64,7 @@ const MODELS = [
   'mock-noendpoint',
   'mock-resp',
   'mock-badrequest',
+  'mock-selffail',
 ];
 
 /** 故障标记按「更具体的先匹配」排列。 */
@@ -733,6 +734,14 @@ async function handle(req, res, requests) {
       400,
       '本站已停用 /v1/chat/completions 接口，请改用 /v1/responses（Responses API），例如 Codex CLI 或在客户端里把接口类型选为 Responses。',
     );
+    return;
+  }
+  if (fault === 'selffail') {
+    // 实测原文（xingchi，2026-12-10）：模型明明可用、同一请求稍后重试就成功，
+    // 却偶发返回 400 {"error":{"message":"Upstream request failed"}}。
+    // 文本里没有一个字指向请求本身 —— 原先它被当成「调用方的问题」直接回传，
+    // 用户白丢一次请求，而另一个候选上游当时是好的。
+    sendError(res, 400, 'Upstream request failed');
     return;
   }
   if (fault === 'badrequest') {

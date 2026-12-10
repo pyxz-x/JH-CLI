@@ -144,6 +144,42 @@ const ROUTING_4XX: RegExp[] = [
   /(不支持|does\s*not\s*support|not\s*support)[^\n]{0,24}(\/v1\/chat\/completions|chat\s*completions|\/v1\/completions)/i,
 ];
 
+/**
+ * 「**该站自己挂了**」的证据，但被包在 4xx 里返回。
+ *
+ * 实测（xingchi，2026-12-10）：模型明明可用、同一请求稍后重试就成功，却偶发
+ * 返回 400 `{"error":{"message":"Upstream request failed"}}` —— 文本里没有一个字
+ * 提到请求本身有问题。原先它被归为「调用方的问题」，于是**不换站直接回传**，
+ * 用户拿到 400；而实际上另一个候选上游当时是好的。
+ *
+ * 这类「中转站把内部故障包成 4xx」的写法在实践中很常见（one-api / new-api
+ * 系的中转尤其如此），所以单独识别出来当作可重试。
+ *
+ * 判据刻意保持收窄：只认**明确指向上游/服务自身**的字样。请求本身的问题
+ * （messages 缺失、temperature 越界）不会说出「上游请求失败」「系统繁忙」
+ * 这类话，所以不会被误伤。
+ */
+const UPSTREAM_SELF_FAILURE: RegExp[] = [
+  // 实测命中的原文
+  /upstream[\s_-]*(request[\s_-]*)?(fail(ed|ure)?|error|unavailable|timeout)/i,
+  /(上游|后端)[^\n]{0,12}(请求)?[^\n]{0,8}(失败|出错|错误|异常|超时|不可用|无响应|拒绝)/,
+  /(系统|服务|网关|服务器|接口)[^\n]{0,10}(繁忙|错误|异常|不可用|维护中|故障|开小差|过载)/,
+  /(internal|server|gateway|service)[\s_-]*(error|failure|unavailable|exception|timeout|overload)/i,
+  /bad\s*gateway|gateway\s*time[\s-]?out|upstream\s*connect[\s_-]*(error|timeout|refused)/i,
+  // 「稍后重试」是瞬时故障的典型措辞；请求写错了不会这么说
+  /(请|稍候|稍后)[^\n]{0,10}(稍后|稍候)?[^\n]{0,6}(重试|再试|重发)|try\s*again\s*later|please\s*(try|retry)\s*again/i,
+  /\b(one_api|new_api|oneapi|newapi)[\s_-]*error\b/i,
+];
+
+export function upstreamSelfFailureEvidence(bodyText: string): string | undefined {
+  if (!bodyText) return undefined;
+  for (const re of UPSTREAM_SELF_FAILURE) {
+    const m = re.exec(bodyText);
+    if (m) return m[0].replace(/\s+/g, ' ').trim().slice(0, 80);
+  }
+  return undefined;
+}
+
 /** 在错误文本里找「这个站供不了」的证据，返回命中的原文片段。 */
 export function routingEvidence(bodyText: string): string | undefined {
   if (!bodyText) return undefined;
@@ -252,6 +288,12 @@ export function classifyUpstreamFailure(status: number, bodyText: string): Upstr
     const evidence = routingEvidence(bodyText);
     if (evidence) {
       return { kind: 'retry', reason: `这个站供不了：${evidence}` };
+    }
+    // 再看是不是「站自己挂了、只是被包成 4xx」。这类同样该换站 ——
+    // 上游文本里没有一个字指向请求本身，把它算成调用方的错会让用户白丢一次请求。
+    const selfFail = upstreamSelfFailureEvidence(bodyText);
+    if (selfFail) {
+      return { kind: 'retry', reason: `该站自身故障：${selfFail}` };
     }
   }
   return { kind: 'client-error', reason: `upstream ${status}` };
